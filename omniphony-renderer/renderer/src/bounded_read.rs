@@ -18,6 +18,17 @@ use std::path::Path;
 /// `max` bytes. Errors: `InvalidInput` for anything but a regular file (a
 /// device, a FIFO, a folder), `InvalidData` for a file over the bound.
 pub fn read(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let (file, len) = open_regular(path, max)?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(too_large(max));
+    }
+    Ok(bytes)
+}
+
+/// Apply the same file checks when only a prepared room header is needed.
+pub(crate) fn open_regular(path: &Path, max: u64) -> io::Result<(std::fs::File, u64)> {
     let file = match open_without_waiting(path) {
         Ok(file) => file,
         // Windows does not open a folder as a file at all, and says so in
@@ -40,12 +51,7 @@ pub fn read(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     if meta.len() > max {
         return Err(too_large(max));
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max {
-        return Err(too_large(max));
-    }
-    Ok(bytes)
+    Ok((file, meta.len()))
 }
 
 /// Open `path` for reading without waiting on it. `O_NONBLOCK` returns at
