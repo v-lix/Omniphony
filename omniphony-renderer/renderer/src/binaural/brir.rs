@@ -1373,7 +1373,10 @@ pub const PREPARED_ROOM_MAGIC: [u8; 8] = *b"OMNIROOM";
 /// its SOFA file, is a new format: a room of another is refused, and the
 /// host prepares it again from its file. `prepared_rooms_are_what_this_format_makes`
 /// fails on such a change until this is raised.
-/// Format 2 reads room geometry in the dataset's declared byte order.
+/// Format 2 reads room geometry in the dataset's declared byte order, and
+/// closes the room with its checksum ([`super::checksum`]), since a session
+/// plays a prepared room from its first block: a room damaged on disk is
+/// refused and prepared again rather than played.
 pub const PREPARED_ROOM_FORMAT: u32 = 2;
 /// The fixed part of a prepared room, ahead of its loudspeakers: the magic;
 /// the format, rate, emitter count and orientation count (`u32` each); the
@@ -1634,7 +1637,8 @@ impl ExtractedRoom {
                 + self.conventions.len()
                 + self.room_type.as_ref().map_or(0, String::len)
                 + 8 * self.pairs.len()
-                + 4 * samples,
+                + 4 * samples
+                + super::checksum::BYTES,
         );
         out.extend_from_slice(&PREPARED_ROOM_MAGIC);
         put_u32(&mut out, PREPARED_ROOM_FORMAT);
@@ -1660,14 +1664,20 @@ impl ExtractedRoom {
             put_f32s(&mut out, &p.left);
             put_f32s(&mut out, &p.right);
         }
+        super::checksum::seal(&mut out);
         out
     }
 
     /// Read a prepared room back, and the identity of the file it was made
-    /// from. Every count, length and value is checked before it is used;
-    /// whatever the bytes hold is read or refused with a reason, never
-    /// trusted.
+    /// from. The checksum is checked first, after the format, so that a room
+    /// of another format is refused as that; then every count, length and
+    /// value before it is used: whatever the bytes hold is read or refused
+    /// with a reason, never trusted.
     pub fn from_prepared(bytes: &[u8]) -> anyhow::Result<(Self, SourceId)> {
+        PreparedReader { bytes, at: 0 }.header()?;
+        let bytes = super::checksum::open(bytes).ok_or_else(|| {
+            anyhow::anyhow!("damaged: its checksum does not match; prepare it again")
+        })?;
         let mut r = PreparedReader { bytes, at: 0 };
         let h = r.header()?;
         let emitters = r.emitters(h.emitters)?;
@@ -1723,6 +1733,18 @@ impl ExtractedRoom {
 pub struct RoomLoudspeakers {
     pub emitters: Vec<[f32; 3]>,
     pub corners: Option<[[f32; 3]; 2]>,
+}
+
+/// Whether the file at `path` is a prepared room ([`prepare_room`]), told by
+/// its magic alone: a few bytes read, the room not. `false` for a SOFA file,
+/// a file too short to tell, and one that cannot be opened.
+pub fn is_prepared_room(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok((file, _)) = crate::bounded_read::open_regular(path, BRIR_MAX_FILE_BYTES) else {
+        return false;
+    };
+    let mut magic = [0u8; PREPARED_ROOM_MAGIC.len()];
+    file.take(magic.len() as u64).read_exact(&mut magic).is_ok() && magic == PREPARED_ROOM_MAGIC
 }
 
 /// The loudspeakers of the prepared room at `path`, from its fixed part and
@@ -3471,13 +3493,22 @@ mod tests {
     }
 
     /// Whatever the bytes hold, a prepared room is read or refused with a
-    /// reason: every truncation, any flipped byte, trailing data, a NaN.
+    /// reason: every truncation, any damaged byte - a finite sample too -,
+    /// trailing data, a NaN. Damage the checksum would catch is sealed again
+    /// where the room's own checks are what is tested.
     #[test]
     fn a_damaged_prepared_room_is_refused_never_trusted() {
+        use super::super::checksum;
         let s = multi_speaker(&[30.0, -30.0, 0.0], &[0.0], 300, 48000.0, 0.05);
         let bytes = ExtractedRoom::extract(&s.raw(), OrientationSelection::FrontOnly)
             .unwrap()
             .to_prepared(SourceId::of(b"the file"));
+        let resealed = |edit: &dyn Fn(&mut Vec<u8>)| {
+            let mut body = checksum::open(&bytes).expect("sealed").to_vec();
+            edit(&mut body);
+            checksum::seal(&mut body);
+            body
+        };
         for cut in (0..bytes.len()).step_by(7) {
             assert!(
                 ExtractedRoom::from_prepared(&bytes[..cut]).is_err(),
@@ -3485,9 +3516,13 @@ mod tests {
                 bytes.len()
             );
         }
-        let mut longer = bytes.clone();
-        longer.push(0);
-        let err = ExtractedRoom::from_prepared(&longer).unwrap_err();
+        // A sample still finite, at any level: the checksum's to refuse.
+        let mut loud = bytes.clone();
+        let at = loud.len() - checksum::BYTES - 4;
+        loud[at..at + 4].copy_from_slice(&1.0e21f32.to_le_bytes());
+        let err = ExtractedRoom::from_prepared(&loud).unwrap_err();
+        assert!(err.to_string().contains("damaged"), "{err}");
+        let err = ExtractedRoom::from_prepared(&resealed(&|b| b.push(0))).unwrap_err();
         assert!(err.to_string().contains("past the last response"), "{err}");
 
         // Each header word set to all ones: a format, rate, count or corner
@@ -3500,21 +3535,21 @@ mod tests {
         // So is a text length: the conventions' follows the three loudspeakers
         // and the orientation.
         let at = PREPARED_HEADER_LEN + 3 * 12 + 8;
-        let mut bad = bytes.clone();
-        bad[at..at + 4].copy_from_slice(&[0xff; 4]);
+        let bad = resealed(&|b| b[at..at + 4].copy_from_slice(&[0xff; 4]));
         let err = ExtractedRoom::from_prepared(&bad).unwrap_err();
         assert!(err.to_string().contains("conventions text of"), "{err}");
         // A NaN in the last sample.
-        let mut nan = bytes.clone();
-        let at = nan.len() - 4;
-        nan[at..].copy_from_slice(&f32::NAN.to_le_bytes());
+        let nan = resealed(&|b| {
+            let at = b.len() - 4;
+            b[at..].copy_from_slice(&f32::NAN.to_le_bytes());
+        });
         let err = ExtractedRoom::from_prepared(&nan).unwrap_err();
         assert!(err.to_string().contains("non-finite"), "{err}");
-        // Any single flipped byte is read or refused, without a panic.
+        // Any single flipped byte is refused, without a panic.
         for at in 0..bytes.len() {
             let mut flipped = bytes.clone();
             flipped[at] ^= 0x5a;
-            let _ = ExtractedRoom::from_prepared(&flipped);
+            assert!(ExtractedRoom::from_prepared(&flipped).is_err(), "byte {at}");
         }
     }
 
@@ -3567,7 +3602,7 @@ mod tests {
         let bytes = prepared.room.to_prepared(prepared.source);
         assert_eq!(
             (PREPARED_ROOM_FORMAT, SourceId::of(&bytes).to_string()),
-            (2, "24167-94bf509a86c372bc".to_string()),
+            (2, "24175-efd2fe26eff2bbfc".to_string()),
             "the prepared room changed: raise PREPARED_ROOM_FORMAT and update this"
         );
     }

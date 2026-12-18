@@ -45,7 +45,8 @@
 //! part of the response follows the head no later than it lies into the
 //! response. Retired banks and sets go back to the worker to be freed. The set loaded for a head-tracked listener holds
 //! every orientation; without tracking only the one nearest straight ahead
-//! is resident (see [`crate::live_params::BrirLiveParams`]).
+//! is resident (see [`crate::live_params::BrirLiveParams`]). A host may load
+//! a prepared room before the first frame instead ([`BrirStage::prepare`]).
 
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -604,6 +605,61 @@ impl BrirStage {
         }
     }
 
+    /// Load the room at `path` with `opts` now, on the calling thread, when
+    /// it is a prepared room ([`crate::binaural::brir::prepare_room`]): the
+    /// set, its front bank and the streams of `buses` buses resident on
+    /// return, so the first frame renders through the room instead of the
+    /// HRTF stage's fallback. The load's status is reported as a worker
+    /// load's is, and a room that fails to load is not asked for again by
+    /// [`Self::ensure_loaded`], as after a failed worker load. Returns
+    /// whether the stage is ready.
+    ///
+    /// A room-response SOFA file is left to the worker that the first frame
+    /// hands it to: reading and partitioning one can take seconds. So is
+    /// every file with synchronous builds on, which load on the requesting
+    /// frame anyway. A no-op when the stage already tracks this load.
+    ///
+    /// For a host's control thread, before the first frame: the load reads
+    /// the file and allocates, never on the audio thread.
+    pub fn prepare(
+        &mut self,
+        path: &str,
+        opts: &BrirLoadOptions,
+        file_generation: u64,
+        buses: usize,
+    ) -> bool {
+        let key = LoadKey {
+            path: path.to_string(),
+            opts: *opts,
+            file_generation,
+        };
+        if self.key.as_ref() == Some(&key) || self.synchronous_builds || path.trim().is_empty() {
+            return self.is_ready();
+        }
+        let file = self.stores.locate(crate::managed_files::Store::Hrtf, path);
+        if !crate::binaural::brir::is_prepared_room(&file) {
+            return false;
+        }
+        let t0 = std::time::Instant::now();
+        self.key = Some(key.clone());
+        if let Some(loaded) = Self::load_ready(
+            &self.plan,
+            key,
+            buses,
+            self.sample_rate,
+            &self.sink,
+            &self.stores,
+        ) {
+            self.adopt(loaded);
+            log::info!(
+                "binaural: room '{path}' ready at {} Hz before the first frame, in {} ms",
+                self.sample_rate,
+                t0.elapsed().as_millis()
+            );
+        }
+        self.is_ready()
+    }
+
     /// Swap a freshly loaded set in, retiring the previous one.
     fn adopt(&mut self, loaded: Loaded) {
         if let Some(old) = self.set.replace(loaded.set) {
@@ -1151,11 +1207,63 @@ pub(crate) mod test_support {
         };
         Arc::new(BrirSet::from_raw(&raw, 48000, &opts).unwrap())
     }
+
+    /// A prepared room of loudspeakers at SOFA azimuths `spk_az` (2 m ring,
+    /// left positive), front view only, 48 kHz, written to `name` in a fresh
+    /// directory of its own: its path.
+    pub(crate) fn prepared_room_file(name: &str, spk_az: &[f32]) -> std::path::PathBuf {
+        use crate::binaural::brir::{ExtractedRoom, OrientationSelection};
+        use crate::binaural::source_id::SourceId;
+        let dir = std::env::temp_dir().join(format!("brir-prepare-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (e, n) = (spk_az.len(), 600);
+        let emitters: Vec<f32> = spk_az
+            .iter()
+            .flat_map(|az| {
+                let az = az.to_radians();
+                [2.0 * az.cos(), 2.0 * az.sin(), 0.0]
+            })
+            .collect();
+        let mut ir = vec![0.0f32; 2 * e * n];
+        for ear in 0..2 {
+            for k in 0..e {
+                let base = (ear * e + k) * n;
+                ir[base + 40 + 5 * k] = if ear == 0 { 0.8 } else { 0.6 };
+                for t in 100..n {
+                    ir[base + t] = 0.05 * (-(t as f32) / 150.0).exp();
+                }
+            }
+        }
+        let raw = RawRoomIr {
+            conventions: "MultiSpeakerBRIR",
+            sample_rate: 48000.0,
+            m: 1,
+            r: 2,
+            e,
+            n,
+            source_position: &[0.0, 0.0, 0.0],
+            emitter_position: &emitters,
+            listener_position: &[0.0, 0.0, 0.0],
+            listener_view: &[1.0, 0.0, 0.0],
+            listener_up: &[],
+            receiver_position: &[],
+            data_ir: &ir,
+            ir_first: 0,
+            data_delay: &[],
+            room_type: None,
+            room_corners: None,
+        };
+        let room = ExtractedRoom::extract(&raw, OrientationSelection::FrontOnly).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, room.to_prepared(SourceId::of(name.as_bytes()))).unwrap();
+        path
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{synth_set, synth_set_decay};
+    use super::test_support::{prepared_room_file, synth_set, synth_set_decay};
     use super::*;
     use crate::binaural::brir::BrirPair;
 
@@ -1991,6 +2099,117 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1, "steady state");
         stage.ensure_loaded("/nonexistent.sofa", &opts, 1, 3);
         assert_eq!(seen.lock().unwrap().len(), 2, "read again");
+    }
+
+    fn status_stage() -> (BrirStage, Arc<std::sync::Mutex<Vec<BrirStatus>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<BrirStatus>::new()));
+        let sink_seen = Arc::clone(&seen);
+        let stage = BrirStage::with_status_sink(
+            48000,
+            Arc::new(move |s| sink_seen.lock().unwrap().push(s)),
+        );
+        (stage, seen)
+    }
+
+    /// Call `ensure_loaded` until `done` holds or ten seconds go by, as the
+    /// frames of a stream would while the worker loads.
+    fn frames_until(
+        stage: &mut BrirStage,
+        path: &str,
+        generation: u64,
+        done: impl Fn(&BrirStage) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done(stage) && std::time::Instant::now() < deadline {
+            stage.ensure_loaded(path, &BrirLoadOptions::default(), generation, 3);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// A prepared room loads on the preparing thread: resident on return,
+    /// its status reported, and the frames that then ask for the same load
+    /// load nothing more - until the file is replaced under its name.
+    #[test]
+    fn a_prepared_room_is_resident_before_the_first_frame() {
+        let room = prepared_room_file("room.room", &[30.0, -30.0, 0.0]);
+        let path = room.to_str().unwrap();
+        let (mut stage, seen) = status_stage();
+        let opts = BrirLoadOptions::default();
+        assert!(stage.prepare(path, &opts, 0, 3));
+        assert!(stage.is_ready());
+        assert_eq!(stage.set_generation(), 1);
+        assert_eq!(stage.set().unwrap().emitters().len(), 3);
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].path, path);
+            assert!(seen[0].loaded.is_some() && seen[0].error.is_none());
+        }
+        assert!(stage.prepare(path, &opts, 0, 3), "prepared again: no load");
+        stage.ensure_loaded(path, &opts, 0, 3);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        stage.ensure_loaded(path, &opts, 0, 3);
+        assert_eq!(stage.set_generation(), 1, "the frames load nothing");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        frames_until(&mut stage, path, 1, |s| s.set_generation() == 2);
+        assert_eq!(stage.set_generation(), 2, "a replaced file loads again");
+        std::fs::remove_dir_all(room.parent().unwrap()).unwrap();
+    }
+
+    /// What `prepare` leaves to the first frame: a file that is not a
+    /// prepared room (a room-response SOFA file, a missing file, no file at
+    /// all) and every load with synchronous builds on. It loads nothing and
+    /// reports nothing for them; the frame's load then does as before.
+    #[test]
+    fn prepare_leaves_all_but_a_prepared_room_to_the_frames() {
+        let room = prepared_room_file("left.room", &[30.0, -30.0, 0.0]);
+        let dir = room.parent().unwrap();
+        let sofa = dir.join("room.sofa");
+        std::fs::write(&sofa, b"\x89HDF\r\n\x1a\nnot a prepared room").unwrap();
+        let opts = BrirLoadOptions::default();
+        for path in [
+            sofa.to_str().unwrap(),
+            dir.join("missing.room").to_str().unwrap(),
+            "",
+        ] {
+            let (mut stage, seen) = status_stage();
+            assert!(!stage.prepare(path, &opts, 0, 3), "{path}");
+            assert!(!stage.is_ready());
+            assert!(seen.lock().unwrap().is_empty(), "{path}: nothing reported");
+            frames_until(&mut stage, path, 0, |_| !seen.lock().unwrap().is_empty());
+            let seen = seen.lock().unwrap();
+            assert!(seen[0].error.is_some(), "{path}: the frame's load reports");
+        }
+
+        let (mut stage, seen) = status_stage();
+        stage.set_synchronous_builds(true);
+        let path = room.to_str().unwrap();
+        assert!(!stage.prepare(path, &opts, 0, 3));
+        assert!(seen.lock().unwrap().is_empty());
+        stage.ensure_loaded(path, &opts, 0, 3);
+        assert!(stage.is_ready(), "loaded by the requesting frame");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A prepared room that cannot be loaded is reported while preparing,
+    /// once: the stage stays unready (the cascade runs on the HRTF stage)
+    /// and the frames do not load it again, as after a failed worker load.
+    #[test]
+    fn a_prepared_room_that_fails_is_reported_once() {
+        let room = prepared_room_file("bad.room", &[30.0, -30.0, 0.0]);
+        std::fs::write(&room, b"OMNIROOM and then nothing a room holds").unwrap();
+        let path = room.to_str().unwrap();
+        let (mut stage, seen) = status_stage();
+        assert!(!stage.prepare(path, &BrirLoadOptions::default(), 0, 3));
+        assert!(!stage.is_ready());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(seen.lock().unwrap()[0].error.is_some());
+        stage.ensure_loaded(path, &BrirLoadOptions::default(), 0, 3);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        stage.ensure_loaded(path, &BrirLoadOptions::default(), 0, 3);
+        assert_eq!(seen.lock().unwrap().len(), 1, "not asked for again");
+        std::fs::remove_dir_all(room.parent().unwrap()).unwrap();
     }
 
     #[test]

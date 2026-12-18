@@ -179,36 +179,41 @@ fn a_session_is_built_on_a_prepared_rooms_loudspeakers_and_reports_it() {
     for decode_thread in [false, true] {
         let (mut engine, data, _) = room_engine(&room, decode_thread);
         let control = engine.renderer_control();
-        // Built on the room: 13 loudspeakers and the LFE, before any audio.
+        // Built on the room: 13 loudspeakers and the LFE, before any audio;
+        // a prepared room is loaded by then too, and the session pans onto
+        // its own topology, placed in the room it was measured in.
         let topology = control.active_topology();
         assert_eq!(topology.num_speakers, 14, "decode_thread {decode_thread}");
         assert_eq!(topology.speaker_layout.speaker_names().last(), Some(&"LFE"));
-        assert_eq!(engine.brir_state(), BrirState::Loading);
+        assert_eq!(engine.brir_state(), BrirState::Ready);
+        assert!(topology.brir_layout, "the session pans onto the room");
+        // Nothing has rendered yet.
         assert!(!engine.brir_rendering());
-        // Panned onto the room's loudspeakers for the stand-in meanwhile,
-        // placed in the room they were measured in: the room's own topology
-        // below places them there too, so no virtual speaker moves when the
-        // room lands and none stands away from its loudspeaker meanwhile.
-        assert_eq!(engine.render_path(), "cascade:13");
-        let built_in = topology.room;
+        let built_on = topology.room;
 
-        let frames = render_until(&mut engine, &data, 2000, Engine::brir_rendering);
-        assert!(frames > 0, "the stream renders");
+        // The first frame out convolves through the room: no stand-in first.
+        let mut out = Vec::new();
+        for p in data.chunks(PACKET) {
+            let chunks = engine
+                .process_raw_within(p, usize::MAX)
+                .expect("process")
+                .expect("an unbounded buffer always fits");
+            if collect(&mut engine, chunks, &mut out) > 0 {
+                break;
+            }
+        }
+        assert!(!out.is_empty(), "the stream renders");
         assert!(
             engine.brir_rendering(),
-            "the room convolves (decode_thread {decode_thread})"
+            "the first frame convolves through the room (decode_thread {decode_thread})"
         );
-        assert_eq!(engine.brir_state(), BrirState::Ready);
         assert_eq!(engine.render_path(), "room:13");
-        // The follower then moves the session onto the room's own topology:
-        // the same loudspeakers, so nothing it was built on is too narrow.
-        render_until(&mut engine, &data, 2000, |e| {
-            e.renderer_control().active_topology().brir_layout
-        });
+        // The follower has nothing left to move.
+        render_until(&mut engine, &data, 50, |_| false);
         let topology = control.active_topology();
-        assert!(topology.brir_layout, "the session pans onto the room");
+        assert!(topology.brir_layout);
         assert_eq!(topology.num_speakers, 14);
-        assert_eq!(topology.room, built_in, "decode_thread {decode_thread}");
+        assert_eq!(topology.room, built_on, "decode_thread {decode_thread}");
         assert!(engine.brir_rendering(), "and still convolves");
         // The room's block is the reported latency (no crossover here).
         assert_eq!(engine.output_latency_samples(), 127);
@@ -304,10 +309,17 @@ fn a_session_is_built_on_a_sofa_rooms_loudspeakers() {
     let dir = scratch("sofa");
     let copy = dir.join("room.sofa");
     std::fs::copy(&room, &copy).unwrap();
-    let (engine, _, _) = room_engine(&copy, false);
+    let (mut engine, data, _) = room_engine(&copy, false);
     let topology = engine.renderer_control().active_topology();
     assert_eq!(topology.num_speakers, 4);
     assert_eq!(topology.speaker_layout.speaker_names().last(), Some(&"LFE"));
+    // Not loaded while the engine was built - reading and partitioning a
+    // SOFA room can take seconds: the stand-in renders until the worker's
+    // load lands, as it always has.
+    assert_eq!(engine.brir_state(), BrirState::Loading);
+    assert!(!topology.brir_layout);
+    render_until(&mut engine, &data, 2000, Engine::brir_rendering);
+    assert!(engine.brir_rendering(), "the room lands from the worker");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -317,8 +329,10 @@ fn a_room_that_cannot_be_loaded_is_reported_and_the_stand_in_renders() {
     let room = dir.join("missing.room");
     std::fs::write(&room, b"OMNIROOM").unwrap(); // the magic, then nothing
     let (mut engine, data, _) = room_engine(&room, false);
-    // Not readable as a prepared room: built on the default layout.
+    // Not readable as a prepared room: built on the default layout, and
+    // reported while the engine was built, where a prepared room loads.
     assert_eq!(engine.renderer_control().active_topology().num_speakers, 12);
+    assert_eq!(engine.brir_state(), BrirState::Failed);
     let mut state = engine.brir_state();
     for p in data.chunks(PACKET).take(400) {
         let chunks = engine.process_raw_within(p, usize::MAX).unwrap().unwrap();

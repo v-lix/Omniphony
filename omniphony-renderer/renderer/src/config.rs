@@ -540,15 +540,22 @@ pub struct BinauralConfig {
     /// key: a patch cannot set it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hrtf_grid_cache: Option<HrtfGridCacheConfig>,
+    /// A file to keep the finished HRIR grid of the embedded KEMAR set in,
+    /// and the sessions it serves (see [`crate::binaural::grid_cache`]):
+    /// every grid of that set, whether selected, a room's direct path or a
+    /// SOFA set's fallback. A host's key, like `hrtf_grid_cache`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kemar_grid_cache: Option<HrtfGridCacheConfig>,
     /// See `Config::extra` — preserve unknown keys through round-trips.
     #[serde(flatten, default, skip_serializing_if = "Mapping::is_empty")]
     pub extra: Mapping,
 }
 
-/// `render.binaural.hrtf_grid_cache`: where the finished grid of a SOFA set is
-/// kept, for sessions with `diffuse_field_eq`, at `sample_rate` or, without
-/// it, at every rate - one file per rate where `path` names `{khz}` or
-/// `{rate}` (see [`crate::binaural::grid_cache::GridCache::file`]).
+/// `render.binaural.hrtf_grid_cache` and `kemar_grid_cache`: where the
+/// finished grid of a set is kept, for sessions with `diffuse_field_eq`, at
+/// `sample_rate` or, without it, at every rate - one file per rate where
+/// `path` names `{khz}` or `{rate}` (see
+/// [`crate::binaural::grid_cache::GridCache::file`]).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HrtfGridCacheConfig {
     pub path: PathBuf,

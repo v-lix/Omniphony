@@ -731,8 +731,10 @@ pub unsafe extern "C" fn orender_hrir_in_use(
 /// refused — the reason is in the log. While it loads and after it is
 /// refused, the HRTF stage renders the virtual array on the embedded set
 /// (`orender_hrir_in_use` reads `saf`). Live, like `orender_hrir_in_use`: a
-/// room is requested with the first rendered block and loaded off the audio
-/// thread. -1 on a NULL handle or an internal error.
+/// prepared room is loaded while the session opens, so it is resident (or
+/// refused) from the start; a room-response SOFA file is requested with the
+/// first rendered block and loaded off the audio thread. -1 on a NULL handle
+/// or an internal error.
 ///
 /// # Safety
 /// `r` is NULL or a live `orender_create` handle.

@@ -488,15 +488,16 @@ impl SpatialRenderer {
     /// host that wants the cost off its first frame calls this once its seed
     /// is done; tests call it to inspect the stage.
     ///
-    /// With headphone output it also builds the HRIR set the seed asks for
-    /// (source, head radius, diffuse-field EQ) here, when it is not the one
-    /// construction built on the defaults: otherwise the first frames would
-    /// play the default set while the worker builds the configured one.
+    /// It prepares the binaural stage first ([`Self::prepare_binaural_stage`]):
+    /// the HRIR set the seed asks for (source, head radius, diffuse-field
+    /// EQ), and a prepared room with the topology on its loudspeakers, which
+    /// the bands are then built for. Otherwise the first frames would play
+    /// the default set while the worker builds the configured one.
     pub fn prepare_speaker_stage(&mut self) -> Result<()> {
+        self.prepare_binaural_stage();
         if self.synchronous_stage_builds {
             self.settle_brir_layout()?;
         }
-        self.settle_binaural_grid();
         let topology = self.control.active_topology();
         // Before the first frame the requested mode is adopted outright, with
         // no fade to keep: nothing to hold a band switch for.
@@ -514,33 +515,114 @@ impl SpatialRenderer {
         Ok(())
     }
 
-    /// Build the HRIR set the live parameters ask for on the calling thread,
-    /// when the output is headphones and it is not the current one: a no-op
-    /// otherwise, and on a set that is already up to date.
-    fn settle_binaural_grid(&mut self) {
-        let g = self.control.live.read();
-        if g.binaural.output_mode != crate::live_params::OutputMode::Binaural {
-            return;
+    /// Build the binaural stage's HRIR grid for the live settings now, on
+    /// the calling thread, instead of on the first [`Self::render_frame`]
+    /// that renders binaural. A no-op when it is already that grid.
+    ///
+    /// Construction does not build it, for the reason it does not build the
+    /// speaker stage's bands: the hosts seed the binaural settings from
+    /// their config after the renderer exists.
+    /// [`Self::prepare_speaker_stage`] calls this once the seed is done, so
+    /// that a session starts on its own grid, at its own level: the source
+    /// it asks for, with its equalisation, read from the host's grid files
+    /// where they keep it - a SOFA set too when they keep its grid, else the
+    /// embedded set while the rebuild worker builds it, since a SOFA set can
+    /// take seconds to build on a small machine, which a session start does
+    /// not wait for (see [`crate::binaural::BinauralRenderer::prepare`]). A
+    /// headphone render on a prepared room loads the room here as well, on
+    /// the loudspeakers the session was built on, so that the first frame
+    /// plays through it (see [`crate::binaural::BrirStage::prepare`]); a
+    /// room-response SOFA file still loads on the stage's worker. Changing
+    /// the rate prepares the new stages the same way.
+    pub(crate) fn prepare_binaural_stage(&mut self) {
+        let (source, head_radius_m, diffuse_field_eq, grid_cache, kemar_grid_cache, room) = {
+            let g = self.control.live.read();
+            let room = match &g.binaural.hrir_source {
+                crate::binaural::HrirSource::Brir(path)
+                    if g.binaural.output_mode == crate::live_params::OutputMode::Binaural =>
+                {
+                    Some((path.clone(), cascade::brir_load_options(&g.binaural)))
+                }
+                _ => None,
+            };
+            (
+                g.binaural.hrir_source.clone(),
+                g.binaural.head_radius_m,
+                g.binaural.diffuse_field_eq,
+                g.binaural.hrtf_grid_cache.clone(),
+                g.binaural.kemar_grid_cache.clone(),
+                room,
+            )
+        };
+        if let Some((path, opts)) = room {
+            let buses = self.control.active_topology().speaker_layout.num_speakers();
+            let ready = self.brir.prepare(
+                &path,
+                &opts,
+                self.control
+                    .brir_file_generation
+                    .load(std::sync::atomic::Ordering::Acquire),
+                buses,
+            );
+            if ready {
+                self.settle_room_topology();
+            }
         }
-        let synchronous = self.synchronous_stage_builds;
-        let started = std::time::Instant::now();
-        self.binaural.set_synchronous_builds(true);
-        let generation = self.binaural.grid_generation();
-        self.binaural.ensure_source(
-            &g.binaural.hrir_source,
-            g.binaural.head_radius_m,
-            g.binaural.diffuse_field_eq,
+        // Built with the live settings read out: nothing holds their lock
+        // for the build.
+        self.binaural.set_grid_cache(grid_cache.as_ref());
+        self.binaural
+            .set_kemar_grid_cache(kemar_grid_cache.as_ref());
+        self.binaural.prepare(
+            &source,
+            head_radius_m,
+            diffuse_field_eq,
             self.control
                 .hrir_file_generation
                 .load(std::sync::atomic::Ordering::Acquire),
         );
-        self.binaural.set_synchronous_builds(synchronous);
-        if self.binaural.grid_generation() != generation {
-            log::info!(
-                "binaural: configured HRIR set built before the first frame in {:.0} ms",
-                started.elapsed().as_secs_f64() * 1e3
-            );
+    }
+
+    /// Once a room has loaded before the first frame: publish the topology on
+    /// the room's own loudspeakers here, as the layout follower would after
+    /// the first frame, so that the speaker stage builds its bands once, for
+    /// it, and the room's measured levels apply from the first block. Skipped
+    /// while a host owns the rebuilds or a rebuild is in flight (the follower
+    /// then settles it); a topology that cannot be built leaves the one in
+    /// force, as the follower does.
+    fn settle_room_topology(&self) {
+        use std::sync::atomic::Ordering;
+        let control = &self.control;
+        if control.relayout_by_host() || !control.render_layout_outdated() {
+            return;
         }
+        if control
+            .recomputing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        if let Some(plan) = control.prepare_topology_rebuild() {
+            let current = control.active_topology();
+            let t0 = std::time::Instant::now();
+            match plan.build_topology_reusing(Some(&current)) {
+                // Overtaken by a stream's grid request: the follower's
+                // rebuild for it lands on the room's layout as well.
+                Ok(topology) => {
+                    if control.publish_topology_if_current(topology, None) {
+                        log::info!(
+                            "Render topology built on the BRIR set's layout before the first \
+                             frame, in {} ms",
+                            t0.elapsed().as_millis()
+                        );
+                    }
+                }
+                Err(e) => log::warn!("Render topology rebuild failed: {e}"),
+            }
+        }
+        control.recomputing.store(false, Ordering::Release);
+        control.bump_live_state();
     }
 
     /// With synchronous builds (offline renders): load the BRIR set a
@@ -1343,6 +1425,8 @@ impl SpatialRenderer {
                 let g = self.control.live.read();
                 self.binaural
                     .set_grid_cache(g.binaural.hrtf_grid_cache.as_ref());
+                self.binaural
+                    .set_kemar_grid_cache(g.binaural.kemar_grid_cache.as_ref());
                 // Compare against the live source in place: no per-frame clone
                 // (the `Sofa` variant carries a heap path), and any rebuild is
                 // pushed to the worker inside `ensure_source`.

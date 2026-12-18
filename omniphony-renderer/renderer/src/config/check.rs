@@ -379,6 +379,11 @@ mod tests {
              master_gain: -3.0\n  auto_gain: false\n  decode_thread: true\n  \
              binaural:\n    output_mode: binaural\n    mode: cascaded\n    \
              hrir_source: sofa\n    hrtf_sofa_path: '{sofa}'\n    \
+             hrtf_grid_cache:\n      path: '/cache/set-{{khz}}.grid'\n      \
+             diffuse_field_eq: true\n    \
+             kemar_grid_cache:\n      path: '/cache/built-in/kemar-{{khz}}.grid'\n      \
+             diffuse_field_eq: true\n    \
+             diffuse_field_eq: true\n    \
              reverb: {{ enabled: true, level: 0.10 }}\n    \
              reflections: {{ enabled: false }}\n"
         );

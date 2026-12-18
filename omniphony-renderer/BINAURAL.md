@@ -144,7 +144,8 @@ smaller.
 | `head_radius_m` | `0.0875` | effective head radius (half the inter-ear distance) for the Woodworth ITD model; fit it to the listener (clamped 0.05–0.15) |
 | `hrir_source` | `saf` | `saf`/`kemar` (embedded measured KEMAR), `synthetic` (analytic head shadow), `sofa` (personalised set, needs the `sofa` build feature), `brir` (a measured room, see *Room responses* below; same build feature) |
 | `hrtf_sofa_path` | — | SOFA file used when `hrir_source: sofa`; kept while another source is selected, and reopened by a bare `sofa`. A file is refused before its responses are read when a measurement's `SourcePosition` is at the listener (no direction), when it measures fewer than three directions, when `Data.IR` holds more than 2²⁴ values, or when the file is larger than 144 MB: the densest free-field sets hold some seven million, and responses longer than that are a room's |
-| `hrtf_grid_cache` | — | a host's file to keep the finished HRIR grid of `hrtf_sofa_path` in: `{ path, sample_rate, diffuse_field_eq }`. A session at that rate and setting loads the grid from it (milliseconds, where building it takes hundreds of CPU milliseconds at background priority) when it holds the grid of the same SOFA bytes in this engine's grid format, and otherwise builds it and writes it over the file; every other session builds as before and leaves it alone. Without `sample_rate` it serves every rate, one file per rate where `path` names `{khz}` (the rate in kHz, `hrtf{khz}.grid` is `hrtf44.grid` at 44.1 kHz) or `{rate}` (Hz), each written at the first session of its rate. A host can build one when the set is chosen, with `orender_hrtf_prepare` (see ABI.md), so the first session reads it too. The key is the host's, for its own files |
+| `hrtf_grid_cache` | — | a host's file to keep the finished HRIR grid of `hrtf_sofa_path` in: `{ path, sample_rate, diffuse_field_eq }`. A session at that rate and setting loads the grid from it (milliseconds, where building it takes hundreds of CPU milliseconds at background priority) when it holds the grid of the same SOFA bytes in this engine's grid format, whole (the file closes with a checksum of its contents, so one damaged on disk is not played), and otherwise builds it and writes it over the file; every other session builds as before and leaves it alone. Without `sample_rate` it serves every rate, one file per rate where `path` names `{khz}` (the rate in kHz, `hrtf{khz}.grid` is `hrtf44.grid` at 44.1 kHz) or `{rate}` (Hz), each written at the first session of its rate. A host can build one when the set is chosen, with `orender_hrtf_prepare` (see ABI.md), so the first session reads it too. A session the file holds the set's grid for starts on the set while the engine is built (identifying the set reads its file: tens of milliseconds for a large one); any other starts on the embedded set while the set is built. The key is the host's, for its own files |
+| `kemar_grid_cache` | — | a host's file to keep the finished HRIR grid of the embedded KEMAR set in: `{ path, sample_rate, diffuse_field_eq }`, as `hrtf_grid_cache`. It serves every grid of that set: the `saf` source, a room's direct path (`brir`, while the room loads), and a SOFA set's stand-in and fallback. A session it serves reads the grid from it, in milliseconds, when it holds this engine's grid of the embedded set in this format, and otherwise builds it - a few hundred milliseconds of CPU on a small board, before the session's first block - and writes it over the file. The engine builds a session's start-up grid once its settings are read, with them: the source asked for with its `diffuse_field_eq` (a SOFA set starts on the grid `hrtf_grid_cache` keeps of it, else on the embedded set, and is built while that plays). The key is the host's, for its own files |
 | `brir_sofa_path` | — | SOFA room-response file, or a room prepared from one (see *Prepared rooms*), used when `hrir_source: brir`; kept while another source is selected, and reopened by a bare `brir` |
 | `brir_head_tracking` | — | keep every measured head orientation of the BRIR resident. Unset: follows head tracking (orientations are loaded while it is in use: `head_tracking.osc_address` set with the `osc` source, or the `nx` or `sony` source; a single one otherwise) |
 | `brir_max_length_s` | `2.0` | longest response kept, seconds (`0` = whole responses) |
@@ -422,7 +423,10 @@ How it renders:
 - **While the file loads, or if it cannot be read**, the virtual room is
   binauralised by the HRTF stage on the embedded KEMAR set instead, and the
   load status (file, shape, or the error) is published to the control
-  surface.
+  surface. A prepared room (see *Prepared rooms*) is loaded while the engine
+  is built, with the session on the room's own loudspeakers by then, so its
+  first block plays through the room; a room-response SOFA file loads on a
+  worker once audio flows, as reading it can take seconds.
 - **What still applies**: the head tracking, the headphone ear gains and the
   BRIR options above. The diffuse-field EQ, head radius, update lattice,
   distance scale, air absorption, reflections and reverb shape the HRTF
@@ -450,11 +454,14 @@ and the loader tells the two apart by content. It also carries the identity
 of the file it was made from (its length and FNV-1a hash), so a host can tell
 from the room alone whether it is the one a file would prepare, and the room
 the loudspeakers were measured in where the file states it. It is of the one
-format this engine reads; a room of another is refused, to be prepared again
-from its file. It renders exactly as the
+format this engine reads, closed by a checksum of its contents; a room of
+another format, or one whose checksum no longer matches (damaged on disk), is
+refused, to be prepared again from its file. It renders exactly as the
 file does without head tracking, loads in milliseconds, and the session is
 built on the room's loudspeakers from the start, so a room with more
-loudspeakers than the 7.1.4 layout still renders on its own. A session
+loudspeakers than the 7.1.4 layout still renders on its own. It loads while
+the engine is built: the session plays through the room from its first
+block, with no stand-in first. A session
 given the SOFA file itself is built on them too, from the file's geometry,
 and a room's loudspeakers come before any layout a host names.
 
