@@ -647,11 +647,21 @@ pub fn hrir_set_from_sofa(
     sample_rate: u32,
     diffuse_field_eq: bool,
 ) -> anyhow::Result<super::hrir::HrirSet> {
-    use sofar::reader::OpenOptions;
     // Its size asked before it is read: the reader below inflates the whole
     // of Data.IR at once, as doubles and again as floats, and a room's
     // responses chosen as an HRTF set do not fit in a small box's memory.
     let bytes = read_hrtf_file(path, stores).map_err(anyhow::Error::msg)?;
+    hrir_set_from_sofa_bytes(path, bytes, sample_rate, diffuse_field_eq)
+}
+
+#[cfg(feature = "sofa")]
+pub(super) fn hrir_set_from_sofa_bytes(
+    path: &str,
+    bytes: Vec<u8>,
+    sample_rate: u32,
+    diffuse_field_eq: bool,
+) -> anyhow::Result<super::hrir::HrirSet> {
+    use sofar::reader::OpenOptions;
     let len = bytes.len() as u64;
     let lazy = sofar::reader::LazySofa::open(&bytes)
         .map_err(|e| anyhow::anyhow!("open SOFA '{path}': {e}"))?;

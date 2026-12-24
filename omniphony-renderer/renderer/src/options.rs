@@ -1526,6 +1526,14 @@ fn seed_all(live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv) {
     for spec in LIVE_OPTIONS {
         (spec.config_seed)(live, render, env);
     }
+    // The host's grid cache, not an option.
+    live.binaural.hrtf_grid_cache = binaural_cfg(render)
+        .and_then(|b| b.hrtf_grid_cache.as_ref())
+        .map(|c| crate::binaural::grid_cache::GridCache {
+            path: c.path.clone(),
+            sample_rate: c.sample_rate,
+            diffuse_field_eq: c.diffuse_field_eq,
+        });
     // Migrate the old phantom boolean + `phantom_params.method` split into the
     // explicit three-position mode. A remembered method remains available even
     // if the old enable switch was off.
