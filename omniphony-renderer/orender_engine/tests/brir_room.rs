@@ -225,8 +225,9 @@ fn a_session_is_built_on_a_prepared_rooms_loudspeakers_and_reports_it() {
         assert_eq!(topology.num_speakers, 14);
         assert_eq!(topology.room, built_on, "decode_thread {decode_thread}");
         assert!(engine.brir_rendering(), "and still convolves");
-        // The room's block is the reported latency (no crossover here).
-        assert_eq!(engine.output_latency_samples(), 127);
+        // The wait for the LFE's low-pass and the room's block are the
+        // reported latency (no crossover here).
+        assert_eq!(engine.output_latency_samples(), 193 + 127);
         // The HRTF stage is not what convolves: its grid is only the stand-in.
         assert_eq!(engine.hrir_status().effective.as_str(), "saf");
     }
