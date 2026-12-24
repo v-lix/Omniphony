@@ -1373,7 +1373,10 @@ pub const PREPARED_ROOM_MAGIC: [u8; 8] = *b"OMNIROOM";
 /// its SOFA file, is a new format: a room of another is refused, and the
 /// host prepares it again from its file. `prepared_rooms_are_what_this_format_makes`
 /// fails on such a change until this is raised.
-/// Format 2 reads room geometry in the dataset's declared byte order.
+/// Format 2 reads room geometry in the dataset's declared byte order, and
+/// closes the room with its checksum ([`super::checksum`]), since a session
+/// plays a prepared room from its first block: a room damaged on disk is
+/// refused and prepared again rather than played.
 pub const PREPARED_ROOM_FORMAT: u32 = 2;
 /// The fixed part of a prepared room, ahead of its loudspeakers: the magic;
 /// the format, rate, emitter count and orientation count (`u32` each); the
@@ -1614,10 +1617,8 @@ impl ExtractedRoom {
     /// The prepared room of this room, made from the SOFA file `source`
     /// identifies: a little-endian image [`Self::from_prepared`] reads back
     /// exactly. The fixed part ([`PREPARED_HEADER_LEN`]); the `E`
-    /// loudspeaker positions, three `f32` each, so that the fixed part and
-    /// they are all a host reads to build its array on them
-    /// ([`prepared_room_loudspeakers`]); the `O` orientations, two `f32`
-    /// each; the conventions and the room type, a `u32` length then UTF-8
+    /// loudspeaker positions, three `f32` each; the `O` orientations, two
+    /// `f32` each; the conventions and the room type, a `u32` length then UTF-8
     /// each; then the `E·O` pairs, emitter-major, each its two `u32` lengths
     /// then the left and right samples.
     pub fn to_prepared(&self, source: SourceId) -> Vec<u8> {
@@ -1634,7 +1635,8 @@ impl ExtractedRoom {
                 + self.conventions.len()
                 + self.room_type.as_ref().map_or(0, String::len)
                 + 8 * self.pairs.len()
-                + 4 * samples,
+                + 4 * samples
+                + super::checksum::BYTES,
         );
         out.extend_from_slice(&PREPARED_ROOM_MAGIC);
         put_u32(&mut out, PREPARED_ROOM_FORMAT);
@@ -1660,14 +1662,20 @@ impl ExtractedRoom {
             put_f32s(&mut out, &p.left);
             put_f32s(&mut out, &p.right);
         }
+        super::checksum::seal(&mut out);
         out
     }
 
     /// Read a prepared room back, and the identity of the file it was made
-    /// from. Every count, length and value is checked before it is used;
-    /// whatever the bytes hold is read or refused with a reason, never
-    /// trusted.
+    /// from. The checksum is checked first, after the format, so that a room
+    /// of another format is refused as that; then every count, length and
+    /// value before it is used: whatever the bytes hold is read or refused
+    /// with a reason, never trusted.
     pub fn from_prepared(bytes: &[u8]) -> anyhow::Result<(Self, SourceId)> {
+        PreparedReader { bytes, at: 0 }.header()?;
+        let bytes = super::checksum::open(bytes).ok_or_else(|| {
+            anyhow::anyhow!("damaged: its checksum does not match; prepare it again")
+        })?;
         let mut r = PreparedReader { bytes, at: 0 };
         let h = r.header()?;
         let emitters = r.emitters(h.emitters)?;
@@ -1718,62 +1726,56 @@ impl ExtractedRoom {
 /// A room's virtual loudspeakers, relative to the listener in the
 /// renderer's frame, metres, and the corners of the room they stand in when
 /// the file states them: what a host builds its virtual array on before the
-/// room loads ([`measured_room_layout`]).
-#[derive(Clone, Debug, PartialEq)]
+/// room loads ([`measured_room_layout`]). For a prepared room, the room
+/// itself too, read whole and checked ([`read_prepared_room`]): its
+/// loudspeakers are the ones its checksum covers, and the room's load builds
+/// on it ([`BrirSet::from_prepared_room`]) rather than reading the file again.
+#[derive(Clone, Debug)]
 pub struct RoomLoudspeakers {
     pub emitters: Vec<[f32; 3]>,
     pub corners: Option<[[f32; 3]; 2]>,
+    pub prepared: Option<ExtractedRoom>,
 }
 
-/// The loudspeakers of the prepared room at `path`, from its fixed part and
-/// their positions alone (see [`ExtractedRoom::to_prepared`]). `Ok(None)`
-/// when the file is not a prepared room (a SOFA file, or too short to
-/// tell); an error when it is one that cannot be read, or of another
-/// format.
-pub fn prepared_room_loudspeakers(
-    path: &std::path::Path,
-) -> anyhow::Result<Option<RoomLoudspeakers>> {
+/// Whether the file at `path` is a prepared room ([`prepare_room`]), told by
+/// its magic alone: a few bytes read, the room not. `false` for a SOFA file,
+/// a file too short to tell, and one that cannot be opened.
+pub fn is_prepared_room(path: &std::path::Path) -> bool {
     use std::io::Read;
-    let (mut file, _) = crate::bounded_read::open_regular(path, BRIR_MAX_FILE_BYTES)?;
-    let mut head = [0u8; PREPARED_HEADER_LEN];
-    let mut got = 0;
-    while got < head.len() {
-        match file.read(&mut head[got..])? {
-            0 => return Ok(None),
-            n => got += n,
-        }
-    }
-    if head[..8] != PREPARED_ROOM_MAGIC {
+    let Ok((file, _)) = crate::bounded_read::open_regular(path, BRIR_MAX_FILE_BYTES) else {
+        return false;
+    };
+    let mut magic = [0u8; PREPARED_ROOM_MAGIC.len()];
+    file.take(magic.len() as u64).read_exact(&mut magic).is_ok() && magic == PREPARED_ROOM_MAGIC
+}
+
+/// The prepared room at `path`, read once and checked: the whole file, its
+/// checksum and every value ([`ExtractedRoom::from_prepared`]). `Ok(None)`
+/// when the file is not a prepared room (a SOFA file, or too short to
+/// tell); an error when it is one that cannot be read, is damaged, or is of
+/// another format.
+pub fn read_prepared_room(path: &std::path::Path) -> anyhow::Result<Option<ExtractedRoom>> {
+    if !is_prepared_room(path) {
         return Ok(None);
     }
-    let h = PreparedReader {
-        bytes: &head,
-        at: 0,
-    }
-    .header()?;
-    let mut positions = vec![0u8; 12 * h.emitters];
-    file.read_exact(&mut positions)
-        .map_err(|e| anyhow::anyhow!("prepared room: {e}"))?;
-    let emitters = PreparedReader {
-        bytes: &positions,
-        at: 0,
-    }
-    .emitters(h.emitters)?;
-    Ok(Some(RoomLoudspeakers {
-        emitters,
-        corners: h.corners,
-    }))
+    let bytes = crate::bounded_read::read(path, BRIR_MAX_FILE_BYTES)
+        .map_err(|e| anyhow::anyhow!("read '{}': {e}", path.display()))?;
+    ExtractedRoom::from_prepared(&bytes).map(|(room, _)| Some(room))
 }
 
 /// The loudspeakers of the room at `path`, whichever form it takes: a
-/// prepared room's ([`prepared_room_loudspeakers`]), or a room-response SOFA
-/// file's from its geometry, front orientation, as the room loads (the file
-/// is read, its responses are not). What a host builds its virtual array on
-/// before the room loads. `Ok(None)` when the file is neither; an error when
-/// it is a room whose loudspeakers cannot be had.
+/// prepared room's, with the room ([`read_prepared_room`]), or a
+/// room-response SOFA file's from its geometry, front orientation, as the
+/// room loads (the file is read, its responses are not). What a host builds
+/// its virtual array on before the room loads. `Ok(None)` when the file is
+/// neither; an error when it is a room whose loudspeakers cannot be had.
 pub fn room_loudspeakers(path: &std::path::Path) -> anyhow::Result<Option<RoomLoudspeakers>> {
-    if let Some(room) = prepared_room_loudspeakers(path)? {
-        return Ok(Some(room));
+    if let Some(room) = read_prepared_room(path)? {
+        return Ok(Some(RoomLoudspeakers {
+            emitters: room.emitters().to_vec(),
+            corners: room.room_corners(),
+            prepared: Some(room),
+        }));
     }
     sofa_room_loudspeakers(path)
 }
@@ -1790,6 +1792,7 @@ fn sofa_room_loudspeakers(path: &std::path::Path) -> anyhow::Result<Option<RoomL
         Ok(Some(RoomLoudspeakers {
             emitters: plan.emitters,
             corners: plan.room_corners,
+            prepared: None,
         }))
     })
 }
@@ -1887,11 +1890,22 @@ impl BrirSet {
             .map_err(|e| anyhow::anyhow!("read '{path}': {e}"))?;
         if bytes.starts_with(&PREPARED_ROOM_MAGIC) {
             return ExtractedRoom::from_prepared(&bytes)
-                .and_then(|(room, _)| room.select(opts.orientations))
-                .and_then(|room| Self::finish(room, engine_rate, opts))
+                .and_then(|(room, _)| Self::from_prepared_room(room, engine_rate, opts))
                 .map_err(|e| anyhow::anyhow!("prepared room '{path}': {e}"));
         }
         Self::from_sofa_bytes(path, &bytes, engine_rate, opts)
+    }
+
+    /// The set of a prepared room already read and checked
+    /// ([`read_prepared_room`]): what [`Self::load`] makes of the file,
+    /// without reading it again.
+    pub fn from_prepared_room(
+        room: ExtractedRoom,
+        engine_rate: u32,
+        opts: &BrirLoadOptions,
+    ) -> anyhow::Result<Self> {
+        room.select(opts.orientations)
+            .and_then(|room| Self::finish(room, engine_rate, opts))
     }
 
     #[cfg(not(feature = "sofa"))]
@@ -3471,13 +3485,22 @@ mod tests {
     }
 
     /// Whatever the bytes hold, a prepared room is read or refused with a
-    /// reason: every truncation, any flipped byte, trailing data, a NaN.
+    /// reason: every truncation, any damaged byte - a finite sample too -,
+    /// trailing data, a NaN. Damage the checksum would catch is sealed again
+    /// where the room's own checks are what is tested.
     #[test]
     fn a_damaged_prepared_room_is_refused_never_trusted() {
+        use super::super::checksum;
         let s = multi_speaker(&[30.0, -30.0, 0.0], &[0.0], 300, 48000.0, 0.05);
         let bytes = ExtractedRoom::extract(&s.raw(), OrientationSelection::FrontOnly)
             .unwrap()
             .to_prepared(SourceId::of(b"the file"));
+        let resealed = |edit: &dyn Fn(&mut Vec<u8>)| {
+            let mut body = checksum::open(&bytes).expect("sealed").to_vec();
+            edit(&mut body);
+            checksum::seal(&mut body);
+            body
+        };
         for cut in (0..bytes.len()).step_by(7) {
             assert!(
                 ExtractedRoom::from_prepared(&bytes[..cut]).is_err(),
@@ -3485,9 +3508,13 @@ mod tests {
                 bytes.len()
             );
         }
-        let mut longer = bytes.clone();
-        longer.push(0);
-        let err = ExtractedRoom::from_prepared(&longer).unwrap_err();
+        // A sample still finite, at any level: the checksum's to refuse.
+        let mut loud = bytes.clone();
+        let at = loud.len() - checksum::BYTES - 4;
+        loud[at..at + 4].copy_from_slice(&1.0e21f32.to_le_bytes());
+        let err = ExtractedRoom::from_prepared(&loud).unwrap_err();
+        assert!(err.to_string().contains("damaged"), "{err}");
+        let err = ExtractedRoom::from_prepared(&resealed(&|b| b.push(0))).unwrap_err();
         assert!(err.to_string().contains("past the last response"), "{err}");
 
         // Each header word set to all ones: a format, rate, count or corner
@@ -3500,21 +3527,21 @@ mod tests {
         // So is a text length: the conventions' follows the three loudspeakers
         // and the orientation.
         let at = PREPARED_HEADER_LEN + 3 * 12 + 8;
-        let mut bad = bytes.clone();
-        bad[at..at + 4].copy_from_slice(&[0xff; 4]);
+        let bad = resealed(&|b| b[at..at + 4].copy_from_slice(&[0xff; 4]));
         let err = ExtractedRoom::from_prepared(&bad).unwrap_err();
         assert!(err.to_string().contains("conventions text of"), "{err}");
         // A NaN in the last sample.
-        let mut nan = bytes.clone();
-        let at = nan.len() - 4;
-        nan[at..].copy_from_slice(&f32::NAN.to_le_bytes());
+        let nan = resealed(&|b| {
+            let at = b.len() - 4;
+            b[at..].copy_from_slice(&f32::NAN.to_le_bytes());
+        });
         let err = ExtractedRoom::from_prepared(&nan).unwrap_err();
         assert!(err.to_string().contains("non-finite"), "{err}");
-        // Any single flipped byte is read or refused, without a panic.
+        // Any single flipped byte is refused, without a panic.
         for at in 0..bytes.len() {
             let mut flipped = bytes.clone();
             flipped[at] ^= 0x5a;
-            let _ = ExtractedRoom::from_prepared(&flipped);
+            assert!(ExtractedRoom::from_prepared(&flipped).is_err(), "byte {at}");
         }
     }
 
@@ -3567,7 +3594,7 @@ mod tests {
         let bytes = prepared.room.to_prepared(prepared.source);
         assert_eq!(
             (PREPARED_ROOM_FORMAT, SourceId::of(&bytes).to_string()),
-            (2, "24167-94bf509a86c372bc".to_string()),
+            (2, "24175-efd2fe26eff2bbfc".to_string()),
             "the prepared room changed: raise PREPARED_ROOM_FORMAT and update this"
         );
     }
@@ -3590,41 +3617,54 @@ mod tests {
         }
         // A free-field HRTF set is refused as a room, not taken for one.
         assert!(room_loudspeakers(&dir.join("Pulse.sofa")).is_err());
-        assert_eq!(room_loudspeakers(&dir.join("README.md")).unwrap(), None);
+        assert!(room_loudspeakers(&dir.join("README.md")).unwrap().is_none());
     }
 
-    /// A host sizes its virtual array from a prepared room's header alone,
-    /// and a file that is not a prepared room says so rather than failing.
+    /// A prepared room is read once, whole, before a session is built on it:
+    /// its loudspeakers come with the room its load builds on, the checksum
+    /// held; a file that is not a prepared room says so, and a damaged one -
+    /// a position or a response - is refused rather than placing a speaker.
     #[test]
-    fn a_prepared_rooms_loudspeakers_are_read_from_its_header() {
+    fn a_prepared_room_is_read_once_and_checked_before_its_loudspeakers_are_used() {
         let dir = std::env::temp_dir().join(format!("brir-header-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let s = multi_speaker(&[30.0, -30.0, 0.0, 110.0], &[0.0], 300, 48000.0, 0.05);
         let room = ExtractedRoom::extract(&s.raw(), OrientationSelection::FrontOnly).unwrap();
         let prepared = dir.join("room.prepared");
-        std::fs::write(&prepared, room.to_prepared(SourceId::of(b"room.sofa"))).unwrap();
-        assert_eq!(
-            prepared_room_loudspeakers(&prepared).unwrap(),
-            Some(RoomLoudspeakers {
-                emitters: room.emitters().to_vec(),
-                corners: None,
-            })
-        );
+        let good = room.to_prepared(SourceId::of(b"room.sofa"));
+        std::fs::write(&prepared, &good).unwrap();
+        let found = room_loudspeakers(&prepared).unwrap().unwrap();
+        assert_eq!(found.emitters, room.emitters());
+        assert_eq!(found.corners, None);
+        let read = found.prepared.expect("the room itself, read");
+        assert_eq!(read.emitters(), room.emitters());
+
+        // The load builds on the room read as on the file.
+        let opts = BrirLoadOptions::default();
+        let want = BrirSet::from_raw(&s.raw(), 48000, &front_or(opts)).unwrap();
+        let loaded = BrirSet::load(prepared.to_str().unwrap(), 48000, &opts).unwrap();
+        assert_same_set(&loaded, &want, "BrirSet::load");
+        let built = BrirSet::from_prepared_room(read, 48000, &opts).unwrap();
+        assert_same_set(&built, &want, "BrirSet::from_prepared_room");
+
+        for (at, what) in [
+            (PREPARED_HEADER_LEN + 3, "a position"),
+            (good.len() - 20, "a response"),
+        ] {
+            let mut bad = good.clone();
+            bad[at] ^= 0x80;
+            std::fs::write(&prepared, &bad).unwrap();
+            let e = room_loudspeakers(&prepared).unwrap_err();
+            assert!(format!("{e:#}").contains("damaged"), "{what}: {e:#}");
+        }
         let other = dir.join("other.sofa");
         std::fs::write(&other, b"\x89HDF\r\n\x1a\nnot a prepared room").unwrap();
-        assert_eq!(prepared_room_loudspeakers(&other).unwrap(), None);
+        assert!(read_prepared_room(&other).unwrap().is_none());
         std::fs::write(&other, b"OMNI").unwrap();
-        assert_eq!(
-            prepared_room_loudspeakers(&other).unwrap(),
-            None,
+        assert!(
+            read_prepared_room(&other).unwrap().is_none(),
             "too short to tell"
         );
-
-        // The same file loads through the one entry point a host uses.
-        let opts = BrirLoadOptions::default();
-        let loaded = BrirSet::load(prepared.to_str().unwrap(), 48000, &opts).unwrap();
-        let want = BrirSet::from_raw(&s.raw(), 48000, &front_or(opts)).unwrap();
-        assert_same_set(&loaded, &want, "BrirSet::load");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3659,11 +3699,17 @@ mod tests {
             let from_room = BrirSet::load(prepared.to_str().unwrap(), 48000, &opts).unwrap();
             assert_eq!(from_room.room_corners(), from_file.room_corners(), "{name}");
             assert_eq!(from_room.room_type(), from_file.room_type(), "{name}");
-            let header = prepared_room_loudspeakers(&prepared).unwrap().unwrap();
-            assert_eq!(header.corners, from_file.room_corners(), "{name}");
-            assert_eq!(header.emitters, room.emitters(), "{name}");
+            let read = room_loudspeakers(&prepared).unwrap().unwrap();
+            assert_eq!(read.corners, from_file.room_corners(), "{name}");
+            assert_eq!(read.emitters, room.emitters(), "{name}");
+            assert!(read.prepared.is_some(), "{name}");
             let sofa = room_loudspeakers(&path).unwrap().unwrap();
-            assert_eq!(sofa, header, "{name}: the same from the file");
+            assert_eq!(
+                sofa.emitters, read.emitters,
+                "{name}: the same from the file"
+            );
+            assert_eq!(sofa.corners, read.corners, "{name}: the same from the file");
+            assert!(sofa.prepared.is_none(), "{name}");
         }
         let with_box = BrirSet::from_sofa(
             fixtures

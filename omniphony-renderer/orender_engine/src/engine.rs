@@ -726,7 +726,7 @@ impl Engine {
         // for its own render mode cannot know a config has since chosen a
         // room. Built on them from the start, the fallback while the room
         // loads renders on the same virtual array.
-        let room = render_cfg.as_ref().and_then(|c| {
+        let mut room = render_cfg.as_ref().and_then(|c| {
             let room = c.binaural.as_ref()?.room_loudspeakers(config_yaml_path)?;
             let center_blend = renderer::config_fields::room::resolve(c)
                 .map_or(renderer::config_fields::room::DEFAULT_CENTER_BLEND, |r| {
@@ -747,7 +747,15 @@ impl Engine {
         // fractions of it, and a topology that placed them in the user's
         // room would put every virtual speaker away from its loudspeaker
         // until the room's own topology replaced it.
-        let room_layout = room.and_then(|(room, center_blend)| {
+        // A prepared room is read whole and checked for this, so the session
+        // is built only on loudspeakers its checksum covers, and a damaged
+        // room shapes nothing: refused here, the session is built on its own
+        // layout, and the room's load reports it. The room read is handed to
+        // that load, which builds on it rather than reading the file again.
+        let offered = room
+            .as_mut()
+            .and_then(|((path, room), _)| Some((path.clone(), room.prepared.take()?)));
+        let room_layout = room.and_then(|((_, room), center_blend)| {
             renderer::binaural::brir::measured_room_layout(
                 &room.emitters,
                 room.corners,
@@ -835,6 +843,10 @@ impl Engine {
             preferred,
             render_cfg.as_ref(),
         )?;
+
+        if let Some((path, room)) = offered {
+            renderer.offer_prepared_room(&path, room);
+        }
 
         // Seed monitoring cadences from config (renderer is the source of
         // truth); embedded default is 10 Hz.
@@ -945,7 +957,12 @@ impl Engine {
 
         // The band engines (a gain table per crossover band), now that the
         // seed above has set the backend and the crossover engine: here, not
-        // on the first frame the player pulls.
+        // on the first frame the player pulls. First the binaural grid the
+        // session starts on, and a prepared room it names: built from the
+        // room read above, on the loudspeakers the session was built on (a
+        // damaged one is refused and reported); then the bands, for the
+        // topology the first frame renders (see
+        // `SpatialRenderer::prepare_binaural_stage`).
         renderer.prepare_speaker_stage()?;
 
         let engine = Self::new(bridge, renderer, sample_rate);
@@ -1128,8 +1145,11 @@ impl Engine {
 
     /// The binaural HRIR build status: the set asked for, the set the grid
     /// actually holds, and why they differ when a SOFA file failed to load.
-    /// Follows the rebuild worker, so it moves from the initial KEMAR set to a
-    /// configured one once that build lands (after the first rendered block).
+    /// The session's start-up grid is built with the engine, from its
+    /// config; a SOFA set starts on the grid the host keeps of it
+    /// (`hrtf_grid_cache`), else on the embedded KEMAR set, and the status
+    /// then follows the rebuild worker to the set once that build lands
+    /// (after the first rendered block).
     pub fn hrir_status(&self) -> std::sync::Arc<renderer::binaural::HrirStatus> {
         self.renderer.renderer_control().binaural_hrir_status()
     }

@@ -414,8 +414,9 @@ fn sessions_can_be_created_and_destroyed_in_turn() {
 }
 
 /// A session on a prepared room: built on its loudspeakers, it reports the
-/// room loading, then resident, and names `brir` as the set convolved once a
-/// frame went through it. NULL handles answer -1 and 0.
+/// room resident as soon as it opens - loaded then, not on the first block -
+/// and names `brir` as the set convolved once a frame went through it, the
+/// first one. NULL handles answer -1 and 0.
 #[test]
 fn a_room_is_named_once_it_convolves() {
     // SAFETY: NULL handles, which the entry points refuse.
@@ -461,23 +462,32 @@ fn a_room_is_named_once_it_convolves() {
     // SAFETY (the block): a live handle and a buffer valid for its length.
     unsafe {
         assert_eq!(orender_channel_count(s.handle), 2, "binaural out");
-        assert_eq!(orender_brir_state(s.handle), 1, "asked for, not loaded");
+        assert_eq!(orender_brir_state(s.handle), 2, "resident at open");
+        let mut buf = [0 as c_char; 16];
+        orender_hrir_in_use(s.handle, buf.as_mut_ptr(), 16);
+        assert_eq!(
+            std::ffi::CStr::from_ptr(buf.as_ptr()).to_bytes(),
+            b"saf",
+            "nothing convolved yet"
+        );
         let data = demo();
         let mut out = Vec::new();
         let mut name = String::new();
         for p in data.chunks(4096).cycle().take(2000) {
-            assert_eq!(process(&s, p, &mut out, 1 << 16).code, 0);
+            let rendered = process(&s, p, &mut out, 1 << 16);
+            assert_eq!(rendered.code, 0);
+            if rendered.frames == 0 {
+                continue;
+            }
+            // The first block out: through the room already.
             let mut buf = [0 as c_char; 16];
             orender_hrir_in_use(s.handle, buf.as_mut_ptr(), 16);
             name = std::ffi::CStr::from_ptr(buf.as_ptr())
                 .to_string_lossy()
                 .into_owned();
-            if name == "brir" {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            break;
         }
-        assert_eq!(name, "brir");
+        assert_eq!(name, "brir", "the first block convolves through the room");
         assert_eq!(orender_brir_state(s.handle), 2);
     }
 }

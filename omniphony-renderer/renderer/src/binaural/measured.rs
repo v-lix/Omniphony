@@ -36,6 +36,16 @@ use super::hrir::{HRIR_LEN, HrirPair, HrirProvider};
 /// Pre-aligned and truncated to `HRIR_LEN` by `tools/gen_saf_hrir.py`.
 static SAF_KEMAR_BLOB: &[u8] = include_bytes!("data/saf_kemar.bin");
 
+/// The identity of the embedded SAF KEMAR measurements, as a grid file keeps
+/// the identity of the SOFA file its grid was built from
+/// ([`super::grid_cache`]): a kept grid of the embedded set is this build's
+/// only while the measurements are the same bytes. Hashed once per process.
+pub(super) fn saf_kemar_id() -> super::source_id::SourceId {
+    static ID: std::sync::LazyLock<super::source_id::SourceId> =
+        std::sync::LazyLock::new(|| super::source_id::SourceId::of(SAF_KEMAR_BLOB));
+    *ID
+}
+
 const BLOB_MAGIC: u32 = 0x4F48_4952; // 'OHIR'
 
 /// Onset detection / alignment parameters (mirror the generator's). Kept for

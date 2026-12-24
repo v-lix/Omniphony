@@ -1,44 +1,51 @@
-//! A file a host names to keep the finished HRIR grid of a SOFA set in.
+//! A file a host names to keep the finished HRIR grid of a SOFA set in, or
+//! of the embedded KEMAR set.
 //!
 //! Building the grid of a SOFA set - resampling, minimum-phase reconstruction,
 //! triangulation, the 5-degree grid, its equalisation and level - takes
 //! hundreds of milliseconds of CPU, and the HRIR worker runs at background
 //! priority, so a busy machine can stretch it to seconds of the embedded set
-//! at every session start. The finished grid is a few MB that loads in
-//! milliseconds.
+//! at every session start. The embedded set's own grid takes the same steps:
+//! a few hundred milliseconds on a small ARM board, before the session's
+//! first block. The finished grid is a few MB that loads in milliseconds.
 //!
 //! A cache serves sessions of one diffuse-field setting, at one sample rate or
 //! at every rate, as the host declares: a session it serves loads the grid
-//! from the file for its rate when the file holds the grid of the same SOFA
-//! bytes ([`SourceId`]), rate and setting, in this engine's format, and
-//! otherwise builds it as without a cache and writes it over the file. A
-//! path naming `{khz}` (the rate in kHz, 44 for 44.1 kHz) or `{rate}` (in Hz)
-//! keeps one file per rate, each written at the first session of its rate.
-//! Every session the cache does not serve builds as before and leaves the
-//! files alone.
+//! from the file for its rate when the file holds the grid of the same
+//! measurements ([`SourceId`]: the SOFA file's bytes, or the embedded set's),
+//! rate and setting, in this engine's format, and otherwise builds it as
+//! without a cache and writes it over the file. A path naming `{khz}` (the
+//! rate in kHz, 44 for 44.1 kHz) or `{rate}` (in Hz) keeps one file per rate,
+//! each written at the first session of its rate. Every session the cache
+//! does not serve builds as before and leaves the files alone.
 //!
 //! A grid is of one format ([`GRID_FORMAT`]), which this engine writes and
-//! reads and no other: a grid of another, or one that does not read whole,
-//! is built again, never played.
+//! reads and no other: a grid of another, one that does not read whole, or
+//! one whose checksum ([`super::checksum`]) does not match - damaged on disk
+//! - is built again, never played.
 
 use std::path::PathBuf;
 
+use super::checksum;
 use super::hrir::HrirSet;
 use super::source_id::SourceId;
 
 const MAGIC: &[u8; 8] = b"OMNIGRID";
 /// The grid format this engine writes and reads, and no other. Any change to
-/// what a grid holds, or to how a SOFA set's grid is built, is a new format,
-/// so that every grid an older engine kept is built again rather than played
-/// as something it is not. `grids_are_what_this_format_makes` fails on such
-/// a change until this is raised.
+/// what a grid holds, or to how a SOFA set's or the embedded set's grid is
+/// built, is a new format, so that every grid an older engine kept is built
+/// again rather than played as something it is not.
+/// `grids_are_what_this_format_makes` and
+/// `kemar_grids_are_what_this_format_makes` fail on such a change until this
+/// is raised.
 /// Format 2 uses the sofar 0.4.1 reader and resampler. Even with the same
 /// tap layout a resampled set can differ from its format 1 grid. It builds a
 /// SOFA set with one flat bass level and equalises the bass with the rest
-/// (#1047, #1050).
+/// (#1047, #1050), and closes the file with its checksum, since a session
+/// starts on a kept grid.
 pub const GRID_FORMAT: u32 = 2;
 /// The magic, the format, the rate and setting served (`u32` each), and the
-/// SOFA file's identity.
+/// measurements' identity. The grid follows, then the checksum of both.
 const HEADER_LEN: usize = 8 + 3 * 4 + SourceId::BYTES;
 
 /// What [`super::BinauralRenderer::prepare_grid_cache`] found.
@@ -103,8 +110,17 @@ impl GridCache {
     pub(super) fn load_of(&self, sample_rate: u32, source: SourceId) -> Option<HrirSet> {
         let file = self.file(sample_rate);
         let bytes = crate::bounded_read::read(&file, super::measured::HRTF_MAX_FILE_BYTES).ok()?;
-        let grid = bytes.strip_prefix(self.header(sample_rate, source).as_slice())?;
-        HrirSet::from_bytes(grid)
+        if !bytes.starts_with(&self.header(sample_rate, source)) {
+            return None;
+        }
+        let Some(whole) = checksum::open(&bytes) else {
+            log::warn!(
+                "HRIR grid cache {}: damaged (its checksum does not match), built again",
+                file.display()
+            );
+            return None;
+        };
+        HrirSet::from_bytes(&whole[HEADER_LEN..])
             .map_err(|e| log::warn!("HRIR grid cache {}: {e:#}", file.display()))
             .ok()
             .filter(|set| set.sample_rate() == sample_rate)
@@ -124,6 +140,7 @@ impl GridCache {
     ) -> std::io::Result<()> {
         let mut bytes = self.header(sample_rate, source);
         bytes.extend_from_slice(&set.to_bytes());
+        checksum::seal(&mut bytes);
         let file = self.file(sample_rate);
         let mut part = file.clone().into_os_string();
         part.push(".part");
@@ -135,8 +152,8 @@ impl GridCache {
             })
     }
 
-    /// What a grid for `sofa` starts with: the magic, the format, the rate
-    /// and setting served, and the SOFA bytes' identity.
+    /// What a grid of `source` starts with: the magic, the format, the rate
+    /// and setting served, and the measurements' identity.
     fn header(&self, sample_rate: u32, source: SourceId) -> Vec<u8> {
         let mut h = Vec::with_capacity(HEADER_LEN);
         h.extend_from_slice(MAGIC);
@@ -146,6 +163,85 @@ impl GridCache {
         h.extend_from_slice(&source.to_bytes());
         h
     }
+}
+
+/// A grid's shape and taps, as the format tests compare them: the rate, the
+/// taps in use and the grid's azimuths and elevations, exactly; then the
+/// taps' energy and moment, two sums that move with any tap.
+#[cfg(test)]
+fn fingerprint(grid: &[u8]) -> (Vec<u32>, f64, f64) {
+    let words: Vec<u32> = grid[..16]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect();
+    let (energy, moment) =
+        grid[16..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .fold((0f64, 0f64), |(e, m), (i, b)| {
+                let v = f64::from(f32::from_le_bytes(*b));
+                (e + v * v, m + v * (i % 97) as f64)
+            });
+    (words, energy, moment)
+}
+
+/// To a part in a million: tighter than any change to how a grid is built,
+/// looser than the rounding of one processor's arithmetic against another's.
+#[cfg(test)]
+fn close(got: f64, want: f64) -> bool {
+    (got - want).abs() <= 1e-6 * want.abs().max(1e-3)
+}
+
+#[cfg(test)]
+mod kemar_tests {
+    use super::*;
+
+    /// What this format makes of the embedded KEMAR set is pinned like a
+    /// SOFA set's (`grids_are_what_this_format_makes`): a kept grid of it
+    /// carries the identity of the embedded measurements, which a change to
+    /// the measurements moves, but not of how its grid is built from them.
+    /// Such a change fails here until [`GRID_FORMAT`] is raised and the
+    /// figures below updated, so that a grid an older engine kept of the
+    /// embedded set is built again rather than played.
+    #[test]
+    fn kemar_grids_are_what_this_format_makes() {
+        use super::super::measured::MeasuredHrirData;
+        for (rate, golden_words, golden_energy, golden_moment) in KEMAR_GOLDEN {
+            let grid =
+                HrirSet::build(&*MeasuredHrirData::saf_kemar_shared(rate), rate, true).to_bytes();
+            let (words, energy, moment) = fingerprint(&grid);
+            assert_eq!(GRID_FORMAT, 2);
+            assert!(
+                words == golden_words
+                    && close(energy, golden_energy)
+                    && close(moment, golden_moment),
+                "the embedded set's grid at {rate} Hz changed: raise GRID_FORMAT and update this - \
+                 {words:?} {energy:e} {moment:e}"
+            );
+        }
+    }
+
+    /// The embedded set, equalised, at 48 kHz (its own rate) and at 96 kHz
+    /// (resampled): the rate, the taps in use, the grid's azimuths and
+    /// elevations; then the taps' energy and moment.
+    const KEMAR_GOLDEN: [(u32, [u32; 4], f64, f64); 2] = [
+        (
+            48_000,
+            [48_000, 128, 72, 27],
+            3.619_703_293_927_355_4e3,
+            2.042_632_006_534_648e5,
+        ),
+        (
+            96_000,
+            [96_000, 256, 72, 27],
+            3.636_276_334_064_674_8e3,
+            2.626_970_558_240_443_4e5,
+        ),
+    ];
 }
 
 #[cfg(all(test, feature = "sofa"))]
@@ -191,7 +287,7 @@ mod tests {
     }
 
     /// Another file or another configuration does not get the grid; nor
-    /// does a grid of another format, or a file cut short.
+    /// does a grid of another format, a file cut short, or one damaged.
     #[test]
     fn a_grid_serves_only_what_built_it() {
         let dir = scratch("stale");
@@ -208,10 +304,18 @@ mod tests {
         let whole = std::fs::read(&c.path).unwrap();
         assert_eq!(&whole[8..12], &GRID_FORMAT.to_le_bytes());
         assert_eq!(&whole[20..HEADER_LEN], &SourceId::of(&sofa).to_bytes());
-        let mut other_rate = whole.clone();
+        // Sealed again, so that the grid's own check refuses it.
+        let mut other_rate = checksum::open(&whole).unwrap().to_vec();
         other_rate[HEADER_LEN..HEADER_LEN + 4].copy_from_slice(&44_100u32.to_le_bytes());
+        checksum::seal(&mut other_rate);
         std::fs::write(&c.path, &other_rate).unwrap();
         assert!(c.load(48_000, &sofa).is_none(), "mismatched inner rate");
+        // A damaged tap that is still a finite value: the checksum's.
+        let tap = HEADER_LEN + 16 + 4 * 1000;
+        let mut damaged = whole.clone();
+        damaged[tap..tap + 4].copy_from_slice(&1.0e21f32.to_le_bytes());
+        std::fs::write(&c.path, &damaged).unwrap();
+        assert!(c.load(48_000, &sofa).is_none(), "a damaged tap");
         for format in [1, GRID_FORMAT + 1] {
             let mut other_format = whole.clone();
             other_format[8..12].copy_from_slice(&format.to_le_bytes());
@@ -284,20 +388,7 @@ mod tests {
             super::super::measured::hrir_set_from_sofa(&path, &Default::default(), 48_000, true)
                 .unwrap()
                 .to_bytes();
-        let words: Vec<u32> = grid[..16]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|w| u32::from_le_bytes(*w))
-            .collect();
-        let (energy, moment) = grid[16..].as_chunks::<4>().0.iter().enumerate().fold(
-            (0f64, 0f64),
-            |(e, m), (i, b)| {
-                let v = f64::from(f32::from_le_bytes(*b));
-                (e + v * v, m + v * (i % 97) as f64)
-            },
-        );
-        let close = |got: f64, want: f64| (got - want).abs() <= 1e-6 * want.abs().max(1e-3);
+        let (words, energy, moment) = fingerprint(&grid);
         assert_eq!(GRID_FORMAT, 2);
         assert!(
             words == GOLDEN_WORDS && close(energy, GOLDEN_ENERGY) && close(moment, GOLDEN_MOMENT),

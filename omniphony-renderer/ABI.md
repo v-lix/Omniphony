@@ -121,9 +121,11 @@ with, using the `hrir_source` selectors (`saf`, `sofa`, `brir`, ...), with the
 the one configured: a SOFA file that failed to load reads as `saf`. A
 configured set is requested with the first rendered block and built off the
 audio thread, so the answer is live and can change shortly after a stream
-starts. It reads `brir` only once a frame was convolved with a room; while a
-room loads, or after it was refused, the HRTF stage renders its virtual
-array on the embedded set and it reads `saf`.
+starts - unless its grid is kept (`binaural.hrtf_grid_cache`), when the
+session starts on it. It reads `brir` only once a frame was convolved with a
+room; while a room loads, or after it was refused, the HRTF stage renders
+its virtual array on the embedded set and it reads `saf`. A prepared room
+loads while the engine is built, so it reads `brir` from the first block.
 
 ### Measured rooms
 
@@ -172,7 +174,9 @@ what it needs through `orender_sofa_describe`.
 
 `orender_brir_state(r)`: 0 no room selected, 1 loading, 2 resident, 3
 refused (the reason is in the log), -1 for a NULL handle. Live, like
-`orender_hrir_in_use`.
+`orender_hrir_in_use`. A prepared room is loaded while the session opens,
+so it reads 2 (or 3) from the start; a room-response SOFA file reads 1
+until its load lands.
 
 `orender_render_path(r, out, cap)` says how the last frames reached the
 headphones: `room:N` while a room of `N` loudspeakers convolves,

@@ -558,15 +558,22 @@ pub struct BinauralConfig {
     /// key: a patch cannot set it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hrtf_grid_cache: Option<HrtfGridCacheConfig>,
+    /// A file to keep the finished HRIR grid of the embedded KEMAR set in,
+    /// and the sessions it serves (see [`crate::binaural::grid_cache`]):
+    /// every grid of that set, whether selected, a room's direct path or a
+    /// SOFA set's fallback. A host's key, like `hrtf_grid_cache`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kemar_grid_cache: Option<HrtfGridCacheConfig>,
     /// See `Config::extra` — preserve unknown keys through round-trips.
     #[serde(flatten, default, skip_serializing_if = "Mapping::is_empty")]
     pub extra: Mapping,
 }
 
-/// `render.binaural.hrtf_grid_cache`: where the finished grid of a SOFA set is
-/// kept, for sessions with `diffuse_field_eq`, at `sample_rate` or, without
-/// it, at every rate - one file per rate where `path` names `{khz}` or
-/// `{rate}` (see [`crate::binaural::grid_cache::GridCache::file`]).
+/// `render.binaural.hrtf_grid_cache` and `kemar_grid_cache`: where the
+/// finished grid of a set is kept, for sessions with `diffuse_field_eq`, at
+/// `sample_rate` or, without it, at every rate - one file per rate where
+/// `path` names `{khz}` or `{rate}` (see
+/// [`crate::binaural::grid_cache::GridCache::file`]).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HrtfGridCacheConfig {
     pub path: PathBuf,
@@ -600,15 +607,16 @@ impl BinauralConfig {
     /// The loudspeakers of the room a headphone session with this section
     /// renders, and its corners where the file states them, when it selects
     /// one: the output is binaural and the source a
-    /// room, prepared ([`crate::binaural::brir::prepare_room`], read from its
-    /// header) or a SOFA file (from its geometry). They are the virtual array
-    /// a session is built on before the room loads. `None` for anything
-    /// else, including a room whose loudspeakers cannot be had (the load
+    /// room, prepared ([`crate::binaural::brir::prepare_room`], read whole and
+    /// checked, the room with them) or a SOFA file (from its geometry), with
+    /// the name the section gives it. They are the virtual array a session is
+    /// built on before the room loads. `None` for anything else, including a
+    /// room whose loudspeakers cannot be had or that is damaged (the load
     /// then reports why).
     pub fn room_loudspeakers(
         &self,
         config: Option<&Path>,
-    ) -> Option<crate::binaural::brir::RoomLoudspeakers> {
+    ) -> Option<(String, crate::binaural::brir::RoomLoudspeakers)> {
         let binaural = self
             .output_mode
             .as_deref()
@@ -624,7 +632,7 @@ impl BinauralConfig {
         let dir = StoreRoot::dir_for_config(config);
         let file = locate_in(dir.as_deref(), Store::Hrtf, &path);
         match crate::binaural::brir::room_loudspeakers(&file) {
-            Ok(room) => room,
+            Ok(room) => room.map(|room| (path, room)),
             Err(e) => {
                 log::warn!("binaural: room '{path}': {e:#}");
                 None
