@@ -202,9 +202,14 @@ impl StoreRoot {
     /// default config directory.
     pub fn dir(&self) -> Option<PathBuf> {
         let config = self.0.as_ref().and_then(|path| path.lock().clone());
+        Self::dir_for_config(config.as_deref())
+    }
+
+    /// Resolve a store directory before the engine control exists.
+    pub fn dir_for_config(config: Option<&Path>) -> Option<PathBuf> {
         match config {
             Some(path) => {
-                let path = std::path::absolute(&path).unwrap_or(path);
+                let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
                 Some(match path.parent() {
                     Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
                     _ => PathBuf::from("."),

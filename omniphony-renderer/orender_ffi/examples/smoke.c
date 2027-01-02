@@ -32,6 +32,10 @@ int main(void) {
 
     if (orender_decoded_sample_rate(NULL) != 0) { puts("FAIL: decoded rate for NULL"); return 20; }
     if (orender_hrir_in_use(NULL, NULL, 0) != 0) { puts("FAIL: HRIR set for NULL"); return 21; }
+    if (orender_brir_state(NULL) != -1) { puts("FAIL: room state for NULL"); return 22; }
+    if (orender_render_path(NULL, NULL, 0) != 0) { puts("FAIL: render path for NULL"); return 23; }
+    if (orender_brir_prepare(NULL, 0, NULL, NULL, NULL, 0) != -3) { puts("FAIL: prepare(NULL)"); return 24; }
+    if (orender_sofa_describe(NULL, 0, NULL, 0) != -3) { puts("FAIL: describe(NULL)"); return 25; }
 
     /* Build id is static and never NULL. */
     const char *build_id = orender_build_id();

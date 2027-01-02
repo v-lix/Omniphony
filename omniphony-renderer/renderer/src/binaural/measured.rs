@@ -494,7 +494,8 @@ fn energy_of(h: &[f32; HRIR_LEN]) -> f32 {
 /// densest free-field sets measure about twelve thousand directions of a
 /// few hundred samples, some seven million values, and responses a hundred
 /// times longer are a room's. Loading inflates them to about sixteen bytes
-/// each at once, so this bounds the stage at a quarter of a GB.
+/// each at once, so this bounds the stage at a quarter of a GB. A set
+/// measured below 48 kHz is counted as it is there ([`hrtf_rate_refusal`]).
 pub const HRTF_MAX_SAMPLES: usize = 1 << 24;
 
 /// The fewest distinct directions an HRTF set may have: the blend takes the
@@ -539,11 +540,34 @@ pub fn read_hrtf_file(
 }
 
 /// Why the HRTF stage would not take an open SOFA file of `len` bytes, read
-/// from its shape and geometry alone (no response is read), or `None` when
-/// it would.
+/// from its shape, geometry and rate alone (no response is read), or `None`
+/// when it would. Shared by the loader and by what a host is told of a file
+/// ([`super::brir::describe_room_file`]), so that the two never disagree.
 #[cfg(feature = "sofa")]
 pub fn hrtf_refusal(sofa: &sofar::reader::LazySofa<'_>, len: u64) -> Option<String> {
-    hrtf_shape_refusal(&sofa.ir_shape(), &sofa.hrtf().source_position.values, len)
+    let (shape, hrtf) = (sofa.ir_shape(), sofa.hrtf());
+    hrtf_shape_refusal(&shape, &hrtf.source_position.values, len)
+        .or_else(|| hrtf_rate_refusal(&shape, hrtf.sample_rate()))
+}
+
+/// [`hrtf_refusal`] of a file whose `Data.IR` has `shape`, one
+/// [`hrtf_shape_refusal`] takes, and which `states` its sampling rate.
+/// Loading brings the responses to the session's rate, so that what a low
+/// rate makes of [`HRTF_MAX_SAMPLES`] is counted too: at 1 kHz every value
+/// becomes 48 at 48 kHz.
+#[cfg(any(test, feature = "sofa"))]
+fn hrtf_rate_refusal(shape: &[usize], states: f32) -> Option<String> {
+    let rate = match super::brir::measured_rate(states) {
+        Ok(rate) => rate,
+        Err(why) => return Some(why),
+    };
+    let values = shape.iter().product::<usize>() as f64 * 48_000.0 / f64::from(rate);
+    (values > HRTF_MAX_SAMPLES as f64).then(|| {
+        format!(
+            "Data.IR, measured at {rate} Hz, holds {values:.0} values at 48 kHz, more than the \
+             {HRTF_MAX_SAMPLES} an HRTF set may hold"
+        )
+    })
 }
 
 /// [`hrtf_refusal`] of a file of `len` bytes whose `Data.IR` has `shape` and
@@ -577,6 +601,12 @@ fn hrtf_shape_refusal(shape: &[usize], positions: &[f32], len: u64) -> Option<St
     // A set given one SourcePosition for every measurement ([I][C]) has
     // that one direction throughout.
     let rows = if positions.len() >= 3 * m { m } else { 1 };
+    if let Some(i) = positions[..3 * rows].iter().position(|v| !v.is_finite()) {
+        return Some(format!(
+            "SourcePosition {} is not finite: no direction to place a response at",
+            i / 3
+        ));
+    }
     let at_listener = positions
         .as_chunks::<3>()
         .0
@@ -1301,6 +1331,40 @@ mod tests {
         let two = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0];
         let refusal = hrtf_shape_refusal(&[3, 2, 256], &two, 1 << 20).unwrap();
         assert!(refusal.starts_with("2 directions measured"), "{refusal}");
+    }
+
+    /// The loader takes no position that is no number, so a host is told so
+    /// of the file.
+    #[test]
+    fn a_set_with_a_position_that_is_no_number_is_no_hrtf_set() {
+        let mut dirs: Vec<f32> = (0..8).flat_map(|i| [1.0, i as f32 * 0.1, 0.0]).collect();
+        assert_eq!(hrtf_shape_refusal(&[8, 2, 16], &dirs, 1 << 20), None);
+        for bad in [f32::NAN, f32::INFINITY] {
+            dirs[3 * 5 + 1] = bad;
+            let refusal = hrtf_shape_refusal(&[8, 2, 16], &dirs, 1 << 20).unwrap();
+            assert!(
+                refusal.starts_with("SourcePosition 5 is not finite"),
+                "{refusal}"
+            );
+        }
+    }
+
+    /// A set measured below 48 kHz is counted as large as it is there: one of
+    /// FABIAN's size is taken at every rate such sets are measured at, and
+    /// refused where a damaged rate would have it grow past what a set may
+    /// hold.
+    #[test]
+    fn a_set_that_grows_too_large_by_its_rate_is_no_hrtf_set() {
+        let fabian = [11_950, 2, 256];
+        for rate in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+            assert_eq!(hrtf_rate_refusal(&fabian, rate), None, "{rate} Hz");
+        }
+        let refusal = hrtf_rate_refusal(&fabian, 3_000.0).unwrap();
+        assert!(refusal.contains("holds 97894400 values"), "{refusal}");
+        // A small set may be of a low rate.
+        assert_eq!(hrtf_rate_refusal(&[836, 2, 128], 8_000.0), None);
+        let refusal = hrtf_rate_refusal(&[836, 2, 128], 999.0).unwrap();
+        assert_eq!(refusal, "implausible sampling rate 999");
     }
 
     fn energy(h: &[f32]) -> f32 {

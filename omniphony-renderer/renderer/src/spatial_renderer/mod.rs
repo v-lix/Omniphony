@@ -1224,6 +1224,7 @@ impl SpatialRenderer {
         let brir_in_use = self
             .headphone_path
             .is_some_and(|path| path.stage == HeadphoneStage::Brir);
+        self.control.set_brir_rendering(brir_in_use);
 
         let bank_serial = self.speaker_stage.bank_serial();
         if self
