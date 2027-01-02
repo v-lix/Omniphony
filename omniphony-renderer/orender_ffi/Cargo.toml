@@ -8,9 +8,10 @@ description = "C ABI for the orender spatial audio renderer (produces liborender
 repository.workspace = true
 
 [lib]
-# Produces liborender.so / orender.dll
+# cdylib produces liborender.so / orender.dll. The rlib lets integration tests
+# under tests/ drive the same public entry points from Rust.
 name = "orender"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 orender_engine.workspace = true
@@ -24,7 +25,8 @@ env_logger.workspace = true
 [dev-dependencies]
 # The OrenderChannelLabel ↔ RChannelLabel discriminant-parity unit test.
 bridge_api.workspace = true
-# The decoder scripted in-process of the end-of-stream tests.
+# The decoders scripted in-process of the end-of-stream tests and of
+# tests/decoder.rs.
 abi_stable.workspace = true
 renderer.workspace = true
 # Not linked: depending on it makes `cargo test` build its cdylib, the bridge
