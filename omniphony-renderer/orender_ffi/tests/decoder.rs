@@ -1,6 +1,6 @@
 //! What the C entry points report about the decoder, over one scripted here
-//! that holds one access unit back. No codec corpus, filesystem config or OSC
-//! port.
+//! that holds an access unit back, as DD+ does. No codec corpus, filesystem
+//! config or OSC port.
 use std::os::raw::c_int;
 use std::ptr;
 
@@ -8,8 +8,8 @@ use abi_stable::std_types::{ROption, RSlice, RStr, RString, RVec};
 use abi_stable::{prefix_type::PrefixTypeTrait, sabi_trait::prelude::TD_Opaque};
 use bridge_api::*;
 use orender::{
-    OrenderRenderer, orender_decoded_sample_rate, orender_hrir_in_use, orender_process,
-    orender_reset,
+    OrenderRenderer, orender_decoded_sample_rate, orender_hrir_in_use,
+    orender_output_latency_samples, orender_process, orender_reset,
 };
 use orender_engine::Engine;
 use orender_engine::bridge_loader::{BridgeLibs, LoadedBridge};
@@ -18,31 +18,51 @@ use orender_engine::decode_step::LogLevelSync;
 use orender_engine::renderer_build::{HostBuildOptions, build_spatial_renderer};
 use renderer::speaker_layout::SpeakerLayout;
 
+/// Set in a packet's byte, beside the rate: a presentation with other labels,
+/// whose audio is `DECODER_LATENCY` samples late.
+const LATE: u8 = 0x80;
+const DECODER_LATENCY: u32 = 100;
+
 #[derive(Default)]
 struct HoldingBridge {
     pending: Option<RDecodedFrame>,
+    /// The frame that went out last was a late one.
+    late: bool,
 }
 
 impl FormatBridge for HoldingBridge {
-    /// A packet is one byte, its frame's rate in kHz, and gives the frame of
-    /// the packet before it. An empty one ends the input.
+    /// A packet is one byte, its frame's rate in kHz. The frame is held until
+    /// the next packet, a `LATE` one goes out at once, behind the one held. An
+    /// empty packet ends the input.
     fn push_packet(&mut self, data: RSlice<'_, u8>, _: RInputTransport, _: u8) -> RPushResult {
-        let frame = data.first().map(|&rate_khz| RDecodedFrame {
-            sampling_frequency: u32::from(rate_khz) * 1000,
+        let frame = data.first().map(|&packet| RDecodedFrame {
+            sampling_frequency: u32::from(packet & !LATE) * 1000,
             sample_count: 4,
             channel_count: 2,
             pcm: RVec::from(vec![1_000_000; 8]),
-            channel_labels: RVec::from(vec![RChannelLabel::L, RChannelLabel::R]),
+            channel_labels: RVec::from(if packet & LATE == 0 {
+                vec![RChannelLabel::L, RChannelLabel::R]
+            } else {
+                vec![RChannelLabel::Ls, RChannelLabel::Rs]
+            }),
             metadata: RVec::new(),
             drc_gain: 1.0,
             drc_ramp_duration: 0,
             dialogue_level: ROption::RNone,
             is_new_segment: false,
         });
+        let late = data.first().is_some_and(|&packet| packet & LATE != 0);
+        let mut frames: RVec<_> = self.pending.take().into_iter().collect();
+        if late {
+            frames.extend(frame);
+        } else {
+            self.pending = frame;
+        }
+        if !frames.is_empty() {
+            self.late = late;
+        }
         RPushResult {
-            frames: std::mem::replace(&mut self.pending, frame)
-                .into_iter()
-                .collect(),
+            frames,
             error_message: RString::new(),
             did_reset: false,
         }
@@ -85,6 +105,9 @@ impl FormatBridge for HoldingBridge {
     }
     fn source_family(&self) -> RString {
         "pcm".into()
+    }
+    fn latency_samples(&self) -> u32 {
+        if self.late { DECODER_LATENCY } else { 0 }
     }
 }
 
@@ -172,6 +195,40 @@ fn the_decoded_rate_is_that_of_the_last_frame_that_came_out() {
         assert_eq!(orender_decoded_sample_rate(r), 48_000);
         orender_reset(r);
         assert_eq!(orender_decoded_sample_rate(r), 48_000);
+    }
+}
+
+/// The latency a host takes off its timestamps is the render's and the
+/// decoder's, and the decoder's part is that of the audio the call returned:
+/// of its first frame when it has one of each kind, as the timestamps are. A
+/// call that returns none leaves it, a seek does not.
+#[test]
+fn the_reported_latency_includes_the_decoders() {
+    let mut engine = engine();
+    let r = (&mut *engine as *mut Engine).cast::<OrenderRenderer>();
+    unsafe {
+        assert_eq!(orender_output_latency_samples(ptr::null()), 0);
+        assert_eq!(orender_output_latency_samples(r), 0);
+        assert_eq!(feed(r, &[48]), (0, 0));
+        assert_eq!(feed(r, &[48]), (0, 4));
+        let render = orender_output_latency_samples(r);
+        for (packet, frames, late) in [
+            (48 | LATE, 8, false),
+            (48 | LATE, 4, true),
+            (48, 0, true),
+            (48, 4, false),
+            (48 | LATE, 8, false),
+            (48 | LATE, 4, true),
+        ] {
+            assert_eq!(feed(r, &[packet]), (0, frames));
+            let decoder = if late { DECODER_LATENCY } else { 0 };
+            assert_eq!(
+                orender_output_latency_samples(r),
+                render + u64::from(decoder)
+            );
+        }
+        orender_reset(r);
+        assert_eq!(orender_output_latency_samples(r), render);
     }
 }
 

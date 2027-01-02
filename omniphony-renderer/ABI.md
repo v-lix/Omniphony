@@ -86,6 +86,13 @@ them is on: its audio comes back later.
   host with no timestamp for a packet passes a value of its choosing and gets
   it back; mpv uses `INT64_MIN`.
 
+Both are of the first sample the call returned, and so is
+`orender_output_latency_samples`, which a host takes off either: how much later
+than that place the audio is, by the render and the decoder. It can change
+within a call: a DD+ stream that turns to Dolby Atmos gives its last plain frame
+and the first one with objects together. The second one's delay is what the next
+call reports. A host that buffers the audio keeps each call's delay with it.
+
 ## End of stream
 
 `orender_drain` renders what the engine still holds when the input ends: with
@@ -271,3 +278,15 @@ host leaves to its user, the host's policy. The file is only read; one over
 1 MiB is refused unread. Returns 0 (accepted, `report` empty), -1 (refused or
 unreadable, the reason in `report`), -3 (NULL path or internal error).
 `orender_create` itself is unchanged.
+
+### Plugin interface
+
+The Rust plugin interface is `bridge_api` 0.8, past upstream's 0.6, for the
+one method below; its package version is independent of the C ABI minor.
+Rebuild the matching renderer and plugins.
+
+`FormatBridge::latency_samples` is how much later than its place in the stream
+a bridge's audio comes out, 0 by default: with DD+ and Dolby Atmos, the delay
+of the filter bank the objects are reconstructed through.
+`orender_output_latency_samples` adds it to the render's own delay, so a host
+that takes the reported latency off its timestamps needs no change.

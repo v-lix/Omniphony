@@ -102,6 +102,14 @@ pub struct RenderedAudio {
     /// packet went in, so this is how a host that stamps its output with its
     /// input timestamps finds which packet it is looking at.
     pub input_pts_us: Option<i64>,
+    /// How many samples later than its place in the stream this block's audio
+    /// is: the render's delay ([`Engine::output_latency_samples`]) and the
+    /// decoder's
+    /// ([`FormatBridge::latency_samples`](bridge_api::FormatBridge::latency_samples),
+    /// 0 for most formats), as both were for it. Per block, because one packet
+    /// may give two kinds: a DD+ stream's last plain frame, held until then,
+    /// and its first one with objects.
+    pub latency: u64,
 }
 
 /// Which bounded-buffer call held output is kept for.
@@ -248,6 +256,9 @@ pub struct Engine {
     /// [`RenderedAudio::input_pts_us`] of the first block with audio the last
     /// bounded-buffer call handed back, for hosts reading it through the C ABI.
     last_output_input_pts: Option<i64>,
+    /// [`RenderedAudio::latency`] of the same block, kept over calls that hand
+    /// back no audio; `None` until there is one.
+    last_output_latency: Option<u64>,
 
     /// Optional OSC live-control server (kept alive here; its Drop stops the
     /// listener thread when the engine is dropped).
@@ -458,6 +469,7 @@ impl Engine {
             only_metadata: false,
             input_pts_us: None,
             last_output_input_pts: None,
+            last_output_latency: None,
             osc: None,
             audio_meter: None,
             host_pcm_declared: false,
@@ -1119,10 +1131,23 @@ impl Engine {
     /// the default filters; non-zero when the linear-phase FIR crossover sits
     /// on the rendered path, and in headphones (some 4 ms, more with a BRIR
     /// room). May change mid-stream (live option / output-mode
-    /// switch); meaningful after the first processed packet. The host uses it
-    /// to shift output timestamps for A/V sync.
+    /// switch); meaningful after the first processed packet.
+    ///
+    /// How far the render is behind the decoded timeline, which the metadata
+    /// and the frames' sample counts share. For A/V sync a host shifts its
+    /// output timestamps by [`RenderedAudio::latency`], which has the
+    /// decoder's delay in it too.
     pub fn output_latency_samples(&self) -> u64 {
         self.renderer.output_latency_samples() as u64
+    }
+
+    /// [`RenderedAudio::latency`] of the block
+    /// [`last_output_input_pts`](Self::last_output_input_pts) is the timestamp
+    /// of. A call that hands back no audio leaves it as it was; before there is
+    /// any, and after a [`reset`](Self::reset), it is the render's alone.
+    pub fn last_output_latency(&self) -> u64 {
+        self.last_output_latency
+            .unwrap_or_else(|| self.output_latency_samples())
     }
 
     /// Configured render mode for channel-based (non-object) content, as a small
@@ -1302,6 +1327,7 @@ impl Engine {
         self.end_pts_us = None;
         self.input_pts_us = None;
         self.last_output_input_pts = None;
+        self.last_output_latency = None;
         // Nothing is in flight now: a switch the live option asked for while
         // packets were on the thread can land here instead of winding down.
         let want_thread = self.live_decode_thread();
@@ -1718,8 +1744,8 @@ impl Engine {
 
     /// `chunks` when they fit in `capacity` interleaved samples; otherwise
     /// `None`, and they are held for the retry `held_for` names. Either way it
-    /// records the timestamp [`last_output_input_pts`](Self::last_output_input_pts)
-    /// reports.
+    /// records what [`last_output_input_pts`](Self::last_output_input_pts) and
+    /// [`last_output_latency`](Self::last_output_latency) report.
     fn fit_or_hold(
         &mut self,
         chunks: Vec<RenderedAudio>,
@@ -1733,6 +1759,7 @@ impl Engine {
         }
         let first = chunks.iter().find(|c| c.n_frames > 0);
         self.last_output_input_pts = first.and_then(|c| c.input_pts_us);
+        self.last_output_latency = first.map(|c| c.latency).or(self.last_output_latency);
         Some(chunks)
     }
 
@@ -1865,7 +1892,7 @@ impl Engine {
     /// the same audio with the same [`RenderedAudio::sample_pos`] and
     /// [`RenderedAudio::input_pts_us`], so the host needs what the
     /// [decode thread](Self::set_decode_thread) asks of it, and nothing is
-    /// added to [`output_latency_samples`](Self::output_latency_samples).
+    /// added to [`RenderedAudio::latency`].
     ///
     /// What is applied as the bridge decodes, the DRC mode, is heard that much
     /// later too; every other setting acts on the render, as without it.
@@ -2315,7 +2342,13 @@ impl Engine {
             sample_rate: self.renderer.sample_rate(),
             sample_pos: sample_pos_at_start,
             input_pts_us: None,
+            latency: self.frame_latency(),
         }))
+    }
+
+    /// [`RenderedAudio::latency`] of the frame just rendered.
+    fn frame_latency(&self) -> u64 {
+        self.output_latency_samples() + u64::from(self.pipeline.stream.declaration.latency)
     }
 
     /// A block of silence `channels` wide for a frame of `sample_count`,
@@ -2335,6 +2368,7 @@ impl Engine {
             sample_rate: self.renderer.sample_rate(),
             sample_pos: self.decoded_samples - sample_count as u64,
             input_pts_us: None,
+            latency: self.frame_latency(),
         }
     }
 }

@@ -573,6 +573,7 @@ pub(super) fn push_fill(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>, 
             sample_rate: format.rate,
             sample_pos: FILL_POS,
             input_pts_us: None,
+            latency: 0,
         }],
     );
 }

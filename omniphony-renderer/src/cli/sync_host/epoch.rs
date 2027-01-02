@@ -790,6 +790,7 @@ mod tests {
             sample_rate: 48_000,
             sample_pos: 0,
             input_pts_us: None,
+            latency: 0,
         }
     }
 

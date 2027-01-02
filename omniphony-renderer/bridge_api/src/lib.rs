@@ -543,6 +543,30 @@ pub trait FormatBridge: Send + Sync + 'static {
     fn channel_tags(&self) -> RVec<RChannelTag> {
         RVec::new()
     }
+
+    /// How many samples later than its place in the stream the current
+    /// presentation's audio is in the frames: what decoding it adds, such as
+    /// the filter bank objects are reconstructed through (DD+ with Dolby
+    /// Atmos). 0, the default, when each sample comes out where the stream has
+    /// it.
+    ///
+    /// Only the audio is late, not the frames: their sample counts add up to
+    /// the stream's, and the first one starts with that much of nothing. So a
+    /// host that plays the audio to a picture takes the delay off its
+    /// timestamps, like the render's own.
+    ///
+    /// Declaration-level like the tags: read when the frame's labels change,
+    /// after [`reset`] and at a segment start, never per frame — so a bridge
+    /// changes it only along with one of those.
+    ///
+    /// A fork addition, appended after upstream's methods: it is why this
+    /// fork's `bridge_api` is ahead of upstream's. A bridge that does not
+    /// implement it states no delay.
+    ///
+    /// [`reset`]: FormatBridge::reset
+    fn latency_samples(&self) -> u32 {
+        0
+    }
 }
 
 /// Owned, heap-allocated bridge trait object.

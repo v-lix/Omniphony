@@ -409,16 +409,21 @@ int orender_sofa_describe(const uint8_t *sofa, uintptr_t len, char *out, uint32_
 // bytes.
 int orender_check_config(const char *path, char *report, uint32_t cap);
 
-// Constant DSP latency of the rendered output, in samples at the engine
-// sample rate: PCM fed to `orender_process` emerges this many samples later
-// in the rendered stream. 0 for the default filters; non-zero when the
-// linear-phase FIR crossover sits on the rendered path, and in headphones
-// (some 4 ms, more with a BRIR room). The host should
-// subtract `latency / sample_rate` from the presentation timestamps of
-// rendered frames (or delay video by the same amount) to preserve A/V sync.
-// May change mid-stream (live crossover / output-mode switch), so poll it
-// per rendered frame; meaningful after the first `orender_process` call.
-// 0 on a NULL handle / error.
+// Constant DSP latency of the output, in samples at the engine sample rate:
+// how much later than its place in the stream the audio fed to
+// `orender_process` emerges. The render's: 0 for the default filters;
+// non-zero when the linear-phase FIR crossover sits on the rendered path,
+// and in headphones (some 4 ms, more with a BRIR room). On top of it the
+// decoder's, for a format whose decoding adds one (DD+ with Dolby Atmos,
+// some 25 ms). The host should subtract `latency / sample_rate` from the
+// presentation timestamps of rendered frames (or delay video by the same
+// amount) to preserve A/V sync. May change mid-stream (live crossover /
+// output-mode switch, a stream that starts or stops carrying objects), so
+// poll it after every `orender_process` or `orender_drain` call that returns
+// audio: it is that audio's, and when the delay changes within it, the one it
+// starts with, as its timestamps are of its first sample. A host that plays
+// the audio later keeps the value with it. Meaningful after the first
+// `orender_process` call. 0 on a NULL handle / error.
 uint64_t orender_output_latency_samples(const struct OrenderRenderer *r);
 
 // Configured render mode for channel-based (non-object) content:

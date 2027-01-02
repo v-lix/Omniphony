@@ -10,7 +10,7 @@
 //!
 //! It delays when a packet's audio comes out of the engine, never what comes
 //! out nor its place in the stream, so it is no latency of the rendered audio
-//! and is not part of `Engine::output_latency_samples`.
+//! and is not part of `RenderedAudio::latency`.
 //!
 //! It holds that much, and one packet, as long as the packets are of one
 //! length. It cannot promise it when they get longer: a host is given two

@@ -19,9 +19,11 @@ use std::time::Instant;
 /// its source family, which selects the placement policy
 /// (`FormatBridge::source_family`), the name it gives the format
 /// (`FormatBridge::source_label`) and the tags it puts on some of its
-/// channels (`FormatBridge::channel_tags`), and the evaluation grid it hints
-/// (`FormatBridge::vbap_cartesian_defaults` and `preferred_vbap_table_mode`:
-/// with several bridges, each stream's own, see `renderer::evaluation_grid`).
+/// channels (`FormatBridge::channel_tags`), how late its audio comes out of
+/// the decoder (`FormatBridge::latency_samples`), and the evaluation grid it
+/// hints (`FormatBridge::vbap_cartesian_defaults` and
+/// `preferred_vbap_table_mode`: with several bridges, each stream's own, see
+/// `renderer::evaluation_grid`).
 ///
 /// Read right after the packet that may change it, and carried with that
 /// packet: a host that decodes on a thread of its own renders a frame while
@@ -33,6 +35,7 @@ pub struct Declaration {
     pub family: String,
     pub label: String,
     pub tags: Vec<ChannelTag>,
+    pub latency: u32,
     pub grid: Option<renderer::evaluation_grid::BridgeHint>,
 }
 
@@ -54,6 +57,7 @@ impl Declaration {
                 .into_iter()
                 .map(ChannelTag::from)
                 .collect(),
+            latency: bridge.latency_samples(),
         }
     }
 }

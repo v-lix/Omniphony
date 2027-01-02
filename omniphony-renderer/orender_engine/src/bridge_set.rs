@@ -558,6 +558,14 @@ impl BridgeSet {
         self.current().channel_tags()
     }
 
+    /// How late the current presentation's audio comes out of the bridge that
+    /// has the stream
+    /// ([`FormatBridge::latency_samples`](bridge_api::FormatBridge::latency_samples)).
+    /// A fork addition, with the method it forwards.
+    pub fn latency_samples(&self) -> u32 {
+        self.current().latency_samples()
+    }
+
     fn slot_name(&self, index: usize) -> String {
         format!("bridge {}", index + 1)
     }

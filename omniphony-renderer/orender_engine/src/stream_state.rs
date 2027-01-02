@@ -39,7 +39,8 @@ use crate::virtual_bed::{
 /// What the bridge declares about the current presentation, as the host
 /// applies it: the family whose placement policy the fixed channels are
 /// planned with, the poses it states for its channels, its name for the
-/// format (empty when it states none) and the tags on its channels.
+/// format (empty when it states none), the tags on its channels and how late
+/// its audio comes out of the decoder.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamDeclaration {
     pub family: SourceFamily,
@@ -49,6 +50,8 @@ pub struct StreamDeclaration {
     /// The channels tagged as dialogue, from `tags`: worked out once here so
     /// the per-frame gain compares no strings.
     pub dialogue_channels: Vec<usize>,
+    /// The decoder's delay on the audio, in samples; 0 when it adds none.
+    pub latency: u32,
     /// The evaluation grid the stream's bridge hints; `None` for content no
     /// bridge declared (live PCM), which keeps the grid in force.
     pub grid: Option<renderer::evaluation_grid::BridgeHint>,
@@ -63,6 +66,7 @@ impl Default for StreamDeclaration {
             label: String::new(),
             tags: Vec::new(),
             dialogue_channels: Vec::new(),
+            latency: 0,
             grid: None,
         }
     }
@@ -87,6 +91,7 @@ impl StreamDeclaration {
             label: declaration.label,
             tags: declaration.tags,
             dialogue_channels,
+            latency: declaration.latency,
             grid: declaration.grid,
         }
     }
@@ -907,6 +912,7 @@ mod tests {
                 family: "dts".to_owned(),
                 label: "DTS".to_owned(),
                 tags: Vec::new(),
+                latency: 7,
                 grid: None,
             },
             &placement,
@@ -921,6 +927,7 @@ mod tests {
         assert_eq!(stream.dialnorm, None);
         assert_eq!(stream.declaration.family, dts);
         assert_eq!(stream.declaration.label, "DTS");
+        assert_eq!(stream.declaration.latency, 7);
         assert_eq!(stream.drc.gain, 0.5);
     }
 
