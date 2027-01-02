@@ -244,6 +244,25 @@ is `grid=built seconds=… bytes=…` or `grid=kept bytes=…`. Returns 0
 a rate outside 1 to 768 kHz, or no SOFA support), -2 (cannot write), -3 (NULL
 path or internal error).
 
-A seek (`orender_reset`) now leaves nothing of the previous stream's room:
-the BRIR stage's histories, the reflections and the late reverb are cleared
-in place with the rest of the per-stream state.
+### Config check
+
+`orender_check_config(path, report, cap)` checks a config file strictly
+(`renderer::config::check`), for a host that builds the config itself - for
+instance merging a file its user edits over its own - and falls back to its
+own config when the result is refused. `orender_create` reads a config
+leniently (a file that does not parse becomes the defaults, unknown keys are
+kept unused, out-of-range options are clamped or ignored); the check refuses
+instead: one YAML mapping that reads as a config no newer build wrote, every
+key known to this build, every number finite, every option within the option
+registry's bounds and among its choices - in every profile and speaker layout
+alike - and a `sofa` / `brir` source naming a file that is there.
+
+It says what the file shows and builds nothing: `orender_create` can still
+return NULL for a config it accepts, one whose gain tables are over the memory
+budget, whose Lua backend has no script or whose decoder does not load, and a
+host falls back to its own config there too. What only a plugin knows is not
+checked either (its parameters, the decoder's `drc_mode`), nor which keys a
+host leaves to its user, the host's policy. The file is only read; one over
+1 MiB is refused unread. Returns 0 (accepted, `report` empty), -1 (refused or
+unreadable, the reason in `report`), -3 (NULL path or internal error).
+`orender_create` itself is unchanged.

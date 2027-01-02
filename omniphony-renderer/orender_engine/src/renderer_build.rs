@@ -8,13 +8,16 @@
 
 use anyhow::{Result, anyhow};
 use bridge_api::{RVbapCartesianDefaults, RVbapTableMode};
+use renderer::backend_registry::{BackendFactory, BackendRegistry};
 use renderer::config::RenderConfig;
+use renderer::config::check::Plugins;
 use renderer::evaluation_grid::EvaluationGrid;
 use renderer::gain_tables::TableFile;
 use renderer::live_params::{PreferredEvaluationMode, RendererControl};
 use renderer::spatial_renderer::{RendererBuild, SpatialRenderer};
 use renderer::spatial_vbap::DistanceModel;
 use renderer::speaker_layout::SpeakerLayout;
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -123,20 +126,45 @@ fn construct(
     let control = renderer.renderer_control();
     // The hint the grid was read against, taken as the one in force.
     control.seed_bridge_grid(hint);
-    // The demonstration backend (`backend_id = "example"`), only in builds
-    // made with the `example-backend` feature.
-    #[cfg(feature = "example-backend")]
-    control.register_backend(Box::new(example_backend::ExampleFactory));
-    // User-scriptable (Lua) backend; selecting `backend_id = "script"` routes
-    // a rebuild through it, reading its `.lua` path from the param store.
-    #[cfg(feature = "script-backend")]
-    control.register_backend(Box::new(script_backend::ScriptFactory));
+    for backend in host_backends() {
+        control.register_backend(backend);
+    }
     #[cfg(not(feature = "script-backend"))]
     control.declare_absent_backend(
         "script",
         "the Lua script backend, left out: no `script-backend` feature",
     );
     Ok(renderer)
+}
+
+/// The backends this host registers beside the renderer's own.
+fn host_backends() -> Vec<Box<dyn BackendFactory>> {
+    Vec::from([
+        // The demonstration backend (`backend_id = "example"`), only in builds
+        // made with the `example-backend` feature.
+        #[cfg(feature = "example-backend")]
+        (Box::new(example_backend::ExampleFactory) as Box<dyn BackendFactory>),
+        // User-scriptable (Lua) backend; selecting `backend_id = "script"`
+        // routes a rebuild through it, reading its `.lua` path from the param
+        // store.
+        #[cfg(feature = "script-backend")]
+        (Box::new(script_backend::ScriptFactory) as Box<dyn BackendFactory>),
+    ])
+}
+
+/// Whether the config file at `path` is one a session of this engine reads as
+/// written ([`renderer::config::check`]), with the backends and the object
+/// generators it has; the reason when it is not.
+pub fn check_config_file(path: &Path) -> Result<(), String> {
+    let mut backends = BackendRegistry::builtin();
+    for backend in host_backends() {
+        backends.register(backend);
+    }
+    let plugins = Plugins {
+        backends: backends.ids().collect(),
+        generators: crate::object_gen::builtin_generators().ids().collect(),
+    };
+    renderer::config::check::check_config_file(path, &plugins)
 }
 
 /// Read the gain table file a render config names (`vbap_table`) onto the

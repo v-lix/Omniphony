@@ -984,7 +984,7 @@ pub fn remember_hrir_file(
 
 /// The selector string of an HRIR source, which `HrirSource::from_str` reads
 /// back to the same source: `saf`, `sofa:<path>`, `pinna:<preset>:<d>:<depth>`, …
-fn hrir_selector(source: &crate::binaural::HrirSource) -> String {
+pub(crate) fn hrir_selector(source: &crate::binaural::HrirSource) -> String {
     use crate::binaural::HrirSource;
     match source {
         HrirSource::Sofa(path) if !path.is_empty() => format!("sofa:{path}"),
