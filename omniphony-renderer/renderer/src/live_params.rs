@@ -2301,6 +2301,11 @@ pub struct RendererControl {
     /// Shared with this engine's [`StoreRoot`](crate::managed_files::StoreRoot)s.
     pub config_path: Arc<Mutex<Option<PathBuf>>>,
 
+    /// Where the host keeps a SOFA set's finished HRIR grid between sessions
+    /// (`binaural.hrtf_grid_cache`): the config's, not a live option, and
+    /// shared with this engine's HRIR worker.
+    grid_caches: crate::binaural::grid_cache::GridCaches,
+
     /// Diagnostic: did the active config path actually load, or did the host
     /// silently fall back to defaults? One of "loaded"/"missing"/"parse_error",
     /// or `None` when no config path was provided (defaults by design). Set at
@@ -2564,6 +2569,7 @@ impl RendererControl {
             options_epoch: std::sync::atomic::AtomicU64::new(0),
             clip_pending: AtomicI32::new(-1),
             config_path: Arc::new(Mutex::new(None)),
+            grid_caches: Default::default(),
             config_status: Mutex::new(None),
             bridge_error: Mutex::new(None),
             host_abi: Mutex::new(None),
@@ -3165,6 +3171,11 @@ impl RendererControl {
     /// set, and only this engine's.
     pub fn stores(&self) -> crate::managed_files::StoreRoot {
         crate::managed_files::StoreRoot::following(Arc::clone(&self.config_path))
+    }
+
+    /// Where the host keeps finished HRIR grids (see the field).
+    pub fn grid_caches(&self) -> &crate::binaural::grid_cache::GridCaches {
+        &self.grid_caches
     }
 
     /// Record whether the active config path actually loaded (see field docs).

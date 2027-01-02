@@ -33,6 +33,7 @@ pub mod brir;
 pub mod brir_stage;
 pub mod convolver;
 pub mod diffuse_field;
+pub mod grid_cache;
 pub mod head_pose;
 pub mod hrir;
 pub mod itd;
@@ -104,6 +105,7 @@ use crate::live_params::{BinauralReflections, BinauralReverb};
 use crate::managed_files::StoreRoot;
 use crate::stage_worker::{StageBuilder, StageWorker};
 use convolver::EarConvolver;
+use grid_cache::GridCaches;
 use hrir::{DirectionKey, HRIR_LEN, HrirPair, HrirSet, ParametricPinnaHrir};
 use measured::MeasuredHrirData;
 use prtf::SpagnolPrtfHrir;
@@ -642,6 +644,8 @@ enum Retired {
 /// Builds the grids ([`BinauralRenderer::ensure_source`]).
 struct GridBuilder {
     sample_rate: u32,
+    /// Where the host keeps a SOFA set's finished grid between sessions.
+    caches: GridCaches,
 }
 
 impl GridBuilder {
@@ -654,6 +658,7 @@ impl GridBuilder {
             request.diffuse_field_eq,
             self.sample_rate,
             stores,
+            &self.caches,
         );
         grid.file_generation = request.file_generation;
         sink(grid.status());
@@ -766,19 +771,32 @@ impl BinauralRenderer {
         diffuse_field_eq: bool,
         sink: HrirStatusSink,
     ) -> Self {
+        Self::with_grid_caches(sample_rate, diffuse_field_eq, GridCaches::default(), sink)
+    }
+
+    /// [`Self::with_status_sink`], a SOFA set's finished grid kept between
+    /// sessions in the file `caches` names (see [`grid_cache`]).
+    pub fn with_grid_caches(
+        sample_rate: u32,
+        diffuse_field_eq: bool,
+        caches: GridCaches,
+        sink: HrirStatusSink,
+    ) -> Self {
         Self::on_worker(
             sample_rate,
             diffuse_field_eq,
+            caches,
             sink,
             StageWorker::with_status_sink,
         )
     }
 
-    /// [`Self::with_status_sink`] on the worker `start` makes of the builder
+    /// [`Self::with_grid_caches`] on the worker `start` makes of the builder
     /// and the sink.
     fn on_worker(
         sample_rate: u32,
         diffuse_field_eq: bool,
+        caches: GridCaches,
         sink: HrirStatusSink,
         start: impl FnOnce(GridBuilder, HrirStatusSink) -> StageWorker<GridBuilder>,
     ) -> Self {
@@ -788,7 +806,10 @@ impl BinauralRenderer {
         // Later builds (allocations, provider renders, SOFA file I/O) must
         // never run on the audio thread: they are the worker's.
         let head_radius_m = itd::DEFAULT_HEAD_RADIUS_M;
-        let builder = GridBuilder { sample_rate };
+        let builder = GridBuilder {
+            sample_rate,
+            caches,
+        };
         let initial = Box::new(builder.grid(
             HrirRequest {
                 source: source.clone(),
@@ -949,19 +970,28 @@ impl BinauralRenderer {
                 || self.file_generation == grid.file_generation)
     }
 
-    /// Build the grid for `requested`. A SOFA source that cannot be loaded
-    /// falls back to the embedded KEMAR set; the grid then records both
-    /// sources and the reason, for [`HrirStatus`].
+    /// Build the grid for `requested`, through the host's `caches` where they
+    /// serve the session. A SOFA source that cannot be loaded falls back to
+    /// the embedded KEMAR set; the grid then records both sources and the
+    /// reason, for [`HrirStatus`].
     fn build_grid(
         requested: HrirSource,
         head_radius_m: f32,
         diffuse_field_eq: bool,
         sample_rate: u32,
         stores: &StoreRoot,
+        caches: &GridCaches,
     ) -> Grid {
         let (set, effective, error) = match &requested {
             HrirSource::Sofa(path) => {
-                match Self::load_sofa(path, diffuse_field_eq, sample_rate, stores) {
+                let cache = caches.sofa(sample_rate, diffuse_field_eq);
+                match Self::load_sofa_cached(
+                    path,
+                    diffuse_field_eq,
+                    sample_rate,
+                    stores,
+                    cache.as_ref(),
+                ) {
                     Ok(set) => (set, requested.clone(), None),
                     Err(reason) => {
                         log::warn!(
@@ -1049,37 +1079,90 @@ impl BinauralRenderer {
         }
     }
 
-    /// The set from a SOFA file, or the reason it could not be loaded — the
-    /// text that reaches the control surface.
-    fn load_sofa(
+    /// Load through the [`grid_cache::GridCache`] that serves the session:
+    /// the grid it keeps when that is this engine's grid of this file, else
+    /// the set built from the file, which it then keeps. A cache that cannot
+    /// be written costs nothing but the next build.
+    fn load_sofa_cached(
         path: &str,
         diffuse_field_eq: bool,
         sample_rate: u32,
         stores: &StoreRoot,
+        cache: Option<&grid_cache::GridCache>,
     ) -> Result<HrirSet, String> {
         if path.trim().is_empty() {
             return Err("no SOFA file selected".to_string());
         }
-        Self::load_sofa_file(path, diffuse_field_eq, sample_rate, stores)
+        // Decode the exact bytes we identified, even if the store replaces
+        // a file under the same name while a grid is building.
+        let sofa = measured::read_hrtf_file(path, stores)?;
+        let Some(cache) = cache else {
+            return Self::load_sofa_bytes(path, sofa, diffuse_field_eq, sample_rate);
+        };
+        let source = source_id::SourceId::of(&sofa);
+        let file = cache.file(sample_rate);
+        if let Some(set) = cache.load_of(sample_rate, source) {
+            log::info!("binaural: HRIR grid of '{path}' from {}", file.display());
+            return Ok(set);
+        }
+        let set = Self::load_sofa_bytes(path, sofa, diffuse_field_eq, sample_rate)?;
+        match cache.store_of(sample_rate, source, &set) {
+            Ok(()) => log::info!("binaural: HRIR grid of '{path}' kept in {}", file.display()),
+            Err(e) => log::warn!(
+                "binaural: HRIR grid of '{path}' not kept in {}: {e}",
+                file.display()
+            ),
+        }
+        Ok(set)
+    }
+
+    /// Build the grid `cache` keeps for the SOFA set at `path` now, ahead of
+    /// any session: what the first session it serves would otherwise do while
+    /// the embedded set plays. A host calls it when the set is chosen, so
+    /// that the first film plays it from the start too. Nothing is built when
+    /// the file already holds this engine's grid of the set, nor for a rate
+    /// no session has ([`brir::PLAUSIBLE_RATES`]).
+    pub fn prepare_grid_cache(
+        path: &str,
+        cache: &grid_cache::GridCache,
+        sample_rate: u32,
+    ) -> Result<grid_cache::Prepared, grid_cache::PrepareError> {
+        use grid_cache::{PrepareError, Prepared};
+        if !brir::PLAUSIBLE_RATES.contains(&sample_rate) {
+            let why = format!("implausible sampling rate {sample_rate}");
+            return Err(PrepareError::Unusable(why));
+        }
+        let sofa =
+            measured::read_hrtf_file(path, &Default::default()).map_err(PrepareError::Unusable)?;
+        let source = source_id::SourceId::of(&sofa);
+        if cache.load_of(sample_rate, source).is_some() {
+            return Ok(Prepared::Kept);
+        }
+        let set = Self::load_sofa_bytes(path, sofa, cache.diffuse_field_eq, sample_rate)
+            .map_err(PrepareError::Unusable)?;
+        cache
+            .store_of(sample_rate, source, &set)
+            .map_err(PrepareError::Write)?;
+        Ok(Prepared::Built)
     }
 
     #[cfg(feature = "sofa")]
-    fn load_sofa_file(
+    fn load_sofa_bytes(
         path: &str,
+        sofa: Vec<u8>,
         diffuse_field_eq: bool,
         sample_rate: u32,
-        stores: &StoreRoot,
     ) -> Result<HrirSet, String> {
-        measured::hrir_set_from_sofa(path, stores, sample_rate, diffuse_field_eq)
+        measured::hrir_set_from_sofa_bytes(path, sofa, sample_rate, diffuse_field_eq)
             .map_err(|e| e.to_string())
     }
 
     #[cfg(not(feature = "sofa"))]
-    fn load_sofa_file(
+    fn load_sofa_bytes(
         _path: &str,
+        _sofa: Vec<u8>,
         _diffuse_field_eq: bool,
         _sample_rate: u32,
-        _stores: &StoreRoot,
     ) -> Result<HrirSet, String> {
         Err("SOFA support not built into this renderer (enable the 'sofa' feature)".to_string())
     }
@@ -2442,12 +2525,18 @@ mod tests {
         let radius = itd::DEFAULT_HEAD_RADIUS_M;
         let eq = crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ;
         let mut queue = None;
-        let mut r = BinauralRenderer::on_worker(48_000, eq, Arc::new(|_| {}), |builder, sink| {
-            StageWorker::with_reclaimer(builder, sink, |rx| {
-                queue = Some(rx);
-                std::thread::current()
-            })
-        });
+        let mut r = BinauralRenderer::on_worker(
+            48_000,
+            eq,
+            GridCaches::default(),
+            Arc::new(|_| {}),
+            |builder, sink| {
+                StageWorker::with_reclaimer(builder, sink, |rx| {
+                    queue = Some(rx);
+                    std::thread::current()
+                })
+            },
+        );
         let mut queue = queue.expect("the queue");
         // A grid of the worker's, not taken yet: held, or the call that asks
         // for it could take it.
@@ -2586,6 +2675,181 @@ mod tests {
         r.ensure_source(&HrirSource::Synthetic, 0.1, true, 0);
         assert!(!r.rebuild_pending());
         assert_ne!(r.hrir_grid_id(), g1);
+    }
+
+    /// A renderer whose host keeps a SOFA set's grid in `cache`.
+    #[cfg(all(feature = "sofa", unix))]
+    fn keeping_grids(sample_rate: u32, cache: &grid_cache::GridCache) -> BinauralRenderer {
+        let caches = GridCaches::default();
+        caches.seed(Some(&crate::config::BinauralConfig {
+            hrtf_grid_cache: Some(crate::config::HrtfGridCacheConfig {
+                path: cache.path.clone(),
+                sample_rate: cache.sample_rate,
+                diffuse_field_eq: cache.diffuse_field_eq,
+                extra: Default::default(),
+            }),
+            ..Default::default()
+        }));
+        BinauralRenderer::with_grid_caches(
+            sample_rate,
+            crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ,
+            caches,
+            Arc::new(|_| {}),
+        )
+    }
+
+    /// A session the host's grid cache serves keeps the grid it built from a
+    /// SOFA file, and the next such session takes the same kernels from it
+    /// without writing it again; a session it does not serve builds as
+    /// before and leaves the file alone.
+    #[cfg(all(feature = "sofa", unix))]
+    #[test]
+    fn a_grid_cache_keeps_a_sofa_grid_for_the_sessions_it_serves() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("hrir-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source =
+            HrirSource::Sofa(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/sofa/tester.sofa").into());
+        let cache = grid_cache::GridCache {
+            path: dir.join("hrtf.grid"),
+            sample_rate: Some(48_000),
+            diffuse_field_eq: true,
+        };
+        let session = |rate: u32, eq: bool| {
+            let mut r = keeping_grids(rate, &cache);
+            r.set_synchronous_builds(true);
+            r.ensure_source(&source, itd::DEFAULT_HEAD_RADIUS_M, eq, 0);
+            assert_eq!(r.hrir.effective, source);
+            r.hrir.set.to_bytes()
+        };
+        let inode = || std::fs::metadata(&cache.path).map(|m| m.ino()).ok();
+
+        session(48_000, false);
+        session(96_000, true);
+        assert_eq!(inode(), None, "not served: nothing kept");
+        let built = session(48_000, true);
+        let kept = inode().expect("kept");
+        assert_eq!(session(48_000, true), built, "the same kernels");
+        assert_eq!(inode(), Some(kept), "read, not written again");
+        session(48_000, false);
+        assert_eq!(
+            inode(),
+            Some(kept),
+            "left alone by a session it does not serve"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A cache for every rate keeps a grid per session rate, each written by
+    /// the first session at its rate and read by the next; a session without
+    /// the cache's equalisation writes none.
+    #[cfg(all(feature = "sofa", unix))]
+    #[test]
+    fn a_cache_for_every_rate_keeps_a_grid_per_session_rate() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("hrir-rates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source =
+            HrirSource::Sofa(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/sofa/tester.sofa").into());
+        let cache = grid_cache::GridCache {
+            path: dir.join("hrtf{khz}.grid"),
+            sample_rate: None,
+            diffuse_field_eq: true,
+        };
+        let session = |rate: u32, eq: bool| {
+            let mut r = keeping_grids(rate, &cache);
+            r.set_synchronous_builds(true);
+            r.ensure_source(&source, itd::DEFAULT_HEAD_RADIUS_M, eq, 0);
+            assert_eq!(r.hrir.effective, source);
+        };
+        let inode = |name: &str| std::fs::metadata(dir.join(name)).map(|m| m.ino()).ok();
+        session(44_100, false);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "not served");
+        session(44_100, true);
+        session(96_000, true);
+        let (at_44, at_96) = (inode("hrtf44.grid").unwrap(), inode("hrtf96.grid").unwrap());
+        session(44_100, true);
+        session(96_000, true);
+        assert_eq!(
+            (inode("hrtf44.grid"), inode("hrtf96.grid")),
+            (Some(at_44), Some(at_96))
+        );
+        assert_eq!(inode("hrtf48.grid"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A grid prepared ahead of any session is the one a session it serves
+    /// then reads, kernel for kernel, without writing it again; preparing it
+    /// again finds it kept, and a file the HRTF stage cannot load is refused
+    /// with nothing written.
+    #[cfg(all(feature = "sofa", unix))]
+    #[test]
+    fn a_grid_prepared_ahead_is_the_one_a_session_reads() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("hrir-prepare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sofa = format!("{}/tests/sofa/tester.sofa", env!("CARGO_MANIFEST_DIR"));
+        let cache = grid_cache::GridCache {
+            path: dir.join("hrtf.grid"),
+            sample_rate: Some(48_000),
+            diffuse_field_eq: true,
+        };
+        let inode = || std::fs::metadata(&cache.path).map(|m| m.ino()).ok();
+
+        let prepared = BinauralRenderer::prepare_grid_cache(&sofa, &cache, 48_000).unwrap();
+        assert_eq!(prepared, grid_cache::Prepared::Built);
+        let kept = inode().expect("kept");
+        let again = BinauralRenderer::prepare_grid_cache(&sofa, &cache, 48_000).unwrap();
+        assert_eq!(again, grid_cache::Prepared::Kept);
+        assert_eq!(inode(), Some(kept), "found, not written again");
+
+        let mut r = keeping_grids(48_000, &cache);
+        r.set_synchronous_builds(true);
+        let source = HrirSource::Sofa(sofa.as_str().into());
+        r.ensure_source(&source, itd::DEFAULT_HEAD_RADIUS_M, true, 0);
+        assert_eq!(r.hrir.effective, source);
+        assert_eq!(inode(), Some(kept), "read by the session, not rebuilt");
+        let built = measured::hrir_set_from_sofa(&sofa, &Default::default(), 48_000, true).unwrap();
+        assert_eq!(r.hrir.set.to_bytes(), built.to_bytes(), "the same kernels");
+
+        let other = grid_cache::GridCache {
+            path: dir.join("other.grid"),
+            ..cache.clone()
+        };
+        let not_sofa = format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
+        assert!(matches!(
+            BinauralRenderer::prepare_grid_cache(&not_sofa, &other, 48_000),
+            Err(grid_cache::PrepareError::Unusable(_))
+        ));
+        assert!(!other.path.exists(), "nothing written for a refused file");
+        // A file larger than any HRTF set is refused unread: sparse here, it
+        // would take its whole size in memory were it read.
+        let huge = dir.join("huge.sofa");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(measured::HRTF_MAX_FILE_BYTES + 1)
+            .unwrap();
+        let huge = huge.to_str().unwrap().to_string();
+        match BinauralRenderer::prepare_grid_cache(&huge, &other, 48_000) {
+            Err(grid_cache::PrepareError::Unusable(why)) => {
+                assert!(why.contains("more than the 144 MB"), "{why}")
+            }
+            other => panic!("{other:?}"),
+        }
+        // Nothing is built for a rate no session has, whatever it would take.
+        for rate in [0, 999, 768_001, u32::MAX] {
+            match BinauralRenderer::prepare_grid_cache(&sofa, &other, rate) {
+                Err(grid_cache::PrepareError::Unusable(why)) => {
+                    assert_eq!(why, format!("implausible sampling rate {rate}"))
+                }
+                other => panic!("{rate}: {other:?}"),
+            }
+        }
+        assert!(!other.path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A move of the sources' file generation (the file was replaced under

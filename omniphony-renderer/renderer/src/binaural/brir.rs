@@ -728,9 +728,10 @@ impl ExtractedRoom {
     }
 }
 
-/// Sampling rates a measurement may be of, Hz. A file that states another is
-/// damaged, and is not resampled from it: the resampler's filter is sized by
-/// the rate, its result by the ratio to the session's.
+/// Sampling rates a measurement may be of, and a finished HRIR grid be
+/// prepared for, Hz. A file that states another is damaged, and is not
+/// resampled from it: the resampler's filter is sized by the rate, its result
+/// by the ratio to the session's.
 pub(super) const PLAUSIBLE_RATES: std::ops::RangeInclusive<u32> = 1_000..=768_000;
 
 /// The sampling rate a SOFA file `states`, in whole Hz, or why no measurement

@@ -363,6 +363,12 @@ pub fn seed_runtime_state_from_render_config(
         render_cfg.and_then(|c| c.diag_rate),
     );
 
+    // Where the host keeps finished HRIR grids: no option, and taken before
+    // the live parameters, which a build may follow at once.
+    control
+        .grid_caches()
+        .seed(render_cfg.and_then(|cfg| cfg.binaural.as_ref()));
+
     // Object-transition ramp mode: honour `render.ramp_mode` (default "sample";
     // "frame" and "interp" evaluate the gains once per block and interpolate
     // them across it, the cheaper choices for constrained hardware). Both the
