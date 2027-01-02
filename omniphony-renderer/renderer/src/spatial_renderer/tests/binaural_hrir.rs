@@ -441,16 +441,20 @@ fn binaural_clipping_flags_ear_and_auto_gain_reduces_master() {
 }
 
 /// The hosts seed the config after the renderer exists, so construction
-/// builds the HRIR set on the defaults. Once the seed is done,
-/// `prepare_speaker_stage` builds the set it asks for: the first frames play
-/// the configured set, with no rebuild queued behind them. A sample rate
-/// change rebuilds the stage on the live value too.
+/// builds no HRIR set. Once the seed is done, `prepare_speaker_stage` builds
+/// the set it asks for: the first frames play the configured set, with no
+/// rebuild queued behind them. A sample rate change rebuilds the stage on
+/// the live value too.
 #[test]
 fn the_configured_hrir_set_is_built_before_the_first_frame() {
     let default_eq = crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ;
     let layout = SpeakerLayout::preset("7.1.4").unwrap();
     let mut r = SpatialRenderer::new(test_support::small_grid_spec(layout)).unwrap();
-    assert_eq!(r.binaural.grid_diffuse_field_eq(), default_eq);
+    assert_eq!(
+        r.binaural.grid_generation(),
+        0,
+        "construction builds no set: the seed decides it"
+    );
     {
         // What a config holding the other value seeds.
         let mut live = r.control.live.write();
@@ -483,10 +487,12 @@ fn the_configured_hrir_set_is_built_before_the_first_frame() {
     assert!(!r.binaural.rebuild_pending());
 }
 
-/// Speaker output does not convolve HRIRs: preparing its stage builds no
-/// HRIR set, whatever the binaural options say.
+/// Speaker output does not convolve HRIRs, but a switch to the headphones
+/// must not build a set on the render thread: preparing its stage builds
+/// the configured set once, as construction does nothing, and preparing
+/// again builds nothing more.
 #[test]
-fn speaker_output_builds_no_hrir_set_when_prepared() {
+fn speaker_output_builds_its_hrir_set_once_when_prepared() {
     let layout = SpeakerLayout::preset("7.1.4").unwrap();
     let mut r = SpatialRenderer::new(test_support::small_grid_spec(layout)).unwrap();
     {
@@ -495,7 +501,104 @@ fn speaker_output_builds_no_hrir_set_when_prepared() {
         live.binaural.diffuse_field_eq = !crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ;
         live.binaural.hrir_source = crate::binaural::HrirSource::Synthetic;
     }
-    let generation = r.binaural.grid_generation();
+    assert_eq!(r.binaural.grid_generation(), 0);
     r.prepare_speaker_stage().unwrap();
-    assert_eq!(r.binaural.grid_generation(), generation);
+    assert_eq!(
+        r.binaural.grid_generation(),
+        1,
+        "one set, the configured one"
+    );
+    assert_eq!(
+        r.binaural.grid_source(),
+        &crate::binaural::HrirSource::Synthetic
+    );
+    assert!(!r.binaural.rebuild_pending());
+    r.prepare_speaker_stage().unwrap();
+    assert_eq!(r.binaural.grid_generation(), 1, "nothing built twice");
+}
+
+/// The binaural stage starts on the grid the seeded settings ask for, built
+/// by `prepare_binaural_stage` and not at construction: with the session's
+/// equalisation and through the host's KEMAR grid file, so the first frames
+/// build nothing more and report nothing new. A rate change prepares the
+/// new stage the same way, at once.
+#[test]
+fn the_binaural_stage_starts_on_the_seeded_grid() {
+    let dir = std::env::temp_dir().join(format!("binaural-start-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut r =
+        SpatialRenderer::new(test_support::spec(SpeakerLayout::preset("7.1.4").unwrap())).unwrap();
+    assert_eq!(
+        r.binaural.grid_generation(),
+        0,
+        "construction builds no grid"
+    );
+    assert!(!r.binaural_rebuild_pending(), "and nothing waits for one");
+    let status = r.control.binaural_hrir_status();
+    {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.binaural.hrir_source = crate::binaural::HrirSource::SafKemar;
+        live.binaural.diffuse_field_eq = true;
+    }
+    r.control
+        .grid_caches()
+        .seed(Some(&crate::config::BinauralConfig {
+            kemar_grid_cache: Some(crate::config::HrtfGridCacheConfig {
+                path: dir.join("kemar{khz}.grid"),
+                sample_rate: None,
+                diffuse_field_eq: true,
+                extra: Default::default(),
+            }),
+            ..Default::default()
+        }));
+    r.prepare_binaural_stage();
+    assert!(!r.binaural_rebuild_pending(), "the seeded grid convolves");
+    assert!(
+        dir.join("kemar48.grid").exists(),
+        "kept for the next session"
+    );
+    let prepared = r.control.binaural_hrir_status();
+    assert!(!std::sync::Arc::ptr_eq(&status, &prepared), "reported");
+    assert_eq!(prepared.effective, crate::binaural::HrirSource::SafKemar);
+
+    let pcm = vec![0.1f32; 480 * 2];
+    for _ in 0..10 {
+        r.render_frame(&pcm, 2, &[], Vec::new(), false).unwrap();
+        assert!(!r.binaural_rebuild_pending(), "nothing to swap in");
+    }
+    assert!(
+        std::sync::Arc::ptr_eq(&prepared, &r.control.binaural_hrir_status()),
+        "no build since"
+    );
+
+    r.set_sample_rate(96_000).unwrap();
+    assert!(!r.binaural_rebuild_pending(), "prepared at the new rate");
+    assert!(dir.join("kemar96.grid").exists());
+    r.render_frame(&pcm, 2, &[], Vec::new(), false).unwrap();
+    assert!(!r.binaural_rebuild_pending());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A host that never prepares the stage still gets the grid its settings
+/// ask for on its first binaural frame, live on that frame.
+#[test]
+fn an_unprepared_binaural_stage_builds_on_its_first_frame() {
+    let mut r =
+        SpatialRenderer::new(test_support::spec(SpeakerLayout::preset("7.1.4").unwrap())).unwrap();
+    {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.binaural.hrir_source = crate::binaural::HrirSource::Synthetic;
+        live.binaural.diffuse_field_eq = true;
+    }
+    let pcm = vec![0.1f32; 480 * 2];
+    let rendered = r.render_frame(&pcm, 2, &[], Vec::new(), false).unwrap();
+    assert!(!r.binaural_rebuild_pending(), "built on the frame");
+    assert_eq!(
+        r.control.binaural_hrir_status().effective,
+        crate::binaural::HrirSource::Synthetic
+    );
+    assert_eq!(rendered.n_channels, 2);
 }

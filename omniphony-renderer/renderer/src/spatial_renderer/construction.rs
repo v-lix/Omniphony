@@ -568,15 +568,19 @@ impl SpatialRenderer {
     /// The binaural stage for `sample_rate`. It reports each HRIR build to the
     /// control, where the state snapshot picks it up; the bump gets it
     /// broadcast.
+    ///
+    /// Its HRIR grid is not built here: the hosts seed the binaural settings
+    /// from their config only after the renderer exists, so a grid built
+    /// here would be the defaults', replaced a moment later when the session
+    /// asks for another source, a kept grid or another equalisation. See
+    /// [`Self::prepare_binaural_stage`].
     fn build_binaural_stage(
         control: &Arc<RendererControl>,
         sample_rate: u32,
     ) -> Box<crate::binaural::BinauralRenderer> {
         let status_control = Arc::clone(control);
-        let diffuse_field_eq = control.live.read().binaural.diffuse_field_eq;
-        let mut stage = crate::binaural::BinauralRenderer::with_grid_caches(
+        let mut stage = crate::binaural::BinauralRenderer::unbuilt(
             sample_rate,
-            diffuse_field_eq,
             control.grid_caches().clone(),
             Arc::new(move |status| {
                 status_control.binaural_hrir_status.store(Arc::new(status));
@@ -644,6 +648,9 @@ impl SpatialRenderer {
         self.brir = Self::build_brir_stage(&self.control, sample_rate);
         self.output_correction = Self::build_output_correction_stage(&self.control, sample_rate);
         self.set_synchronous_stage_builds(self.synchronous_stage_builds);
+        // The settings are seeded by now: the session goes on at the new
+        // rate on its own grid and room, built here like the stages.
+        self.prepare_binaural_stage();
         self.virtual_bus.clear();
         self.last_mix_num_speakers = 0;
         self.mode_fade = None;

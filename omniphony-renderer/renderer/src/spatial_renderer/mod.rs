@@ -531,15 +531,16 @@ impl SpatialRenderer {
     /// host that wants the cost off its first frame calls this once its seed
     /// is done; tests call it to inspect the stage.
     ///
-    /// With headphone output it also builds the HRIR set the seed asks for
-    /// (source, head radius, diffuse-field EQ) here, when it is not the one
-    /// construction built on the defaults: otherwise the first frames would
-    /// play the default set while the worker builds the configured one.
+    /// It prepares the binaural stage first ([`Self::prepare_binaural_stage`]):
+    /// the HRIR set the seed asks for (source, head radius, diffuse-field
+    /// EQ), and a prepared room with the topology on its loudspeakers, which
+    /// the bands are then built for. Otherwise the first frames would play
+    /// the default set while the worker builds the configured one.
     pub fn prepare_speaker_stage(&mut self) -> Result<()> {
+        self.prepare_binaural_stage();
         if self.synchronous_stage_builds {
             self.settle_brir_layout()?;
         }
-        self.settle_binaural_grid();
         let topology = self.control.active_topology();
         // Before the first frame the requested mode is adopted outright, with
         // no fade to keep: nothing to hold a band switch for.
@@ -558,33 +559,64 @@ impl SpatialRenderer {
         Ok(())
     }
 
-    /// Build the HRIR set the live parameters ask for on the calling thread,
-    /// when the output is headphones and it is not the current one: a no-op
-    /// otherwise, and on a set that is already up to date.
-    fn settle_binaural_grid(&mut self) {
-        let g = self.control.live.read();
-        if g.binaural.output_mode != crate::live_params::OutputMode::Binaural {
-            return;
-        }
-        let synchronous = self.synchronous_stage_builds;
-        let started = std::time::Instant::now();
-        self.binaural.set_synchronous_builds(true);
-        let generation = self.binaural.grid_generation();
-        self.binaural.ensure_source(
-            &g.binaural.hrir_source,
-            g.binaural.head_radius_m,
-            g.binaural.diffuse_field_eq,
-            self.control
-                .hrir_file_generation
-                .load(std::sync::atomic::Ordering::Acquire),
-        );
-        self.binaural.set_synchronous_builds(synchronous);
-        if self.binaural.grid_generation() != generation {
-            log::info!(
-                "binaural: configured HRIR set built before the first frame in {:.0} ms",
-                started.elapsed().as_secs_f64() * 1e3
+    /// The prepared room at `path`, already read and checked: its load
+    /// builds on it rather than reading the file again (see
+    /// [`crate::binaural::BrirStage::offer_prepared_room`]).
+    pub fn offer_prepared_room(&mut self, path: &str, room: crate::binaural::brir::ExtractedRoom) {
+        self.brir.offer_prepared_room(path, room);
+    }
+
+    /// Build the binaural stage's HRIR grid for the live settings now, on
+    /// the calling thread, instead of on the first [`Self::render_frame`]
+    /// that renders binaural. A no-op when it is already that grid. Speaker
+    /// output gets its grid too: a switch to the headphones must not build
+    /// one on the render thread.
+    ///
+    /// Construction does not build it, for the reason it does not build the
+    /// speaker stage's bands: the hosts seed the binaural settings from
+    /// their config after the renderer exists.
+    /// [`Self::prepare_speaker_stage`] calls this once the seed is done, so
+    /// that a session starts on its own grid, at its own level: the source
+    /// it asks for, with its equalisation, read from the host's grid files
+    /// where they keep it - a SOFA set too when they keep its grid, else the
+    /// embedded set while the rebuild worker builds it, since a SOFA set can
+    /// take seconds to build on a small machine, which a session start does
+    /// not wait for (see [`crate::binaural::BinauralRenderer::prepare`]). A
+    /// headphone render on a prepared room loads the room here as well, on
+    /// the loudspeakers the session was built on, so that the first frame
+    /// plays through it (see [`crate::binaural::BrirStage::prepare`]); a
+    /// room-response SOFA file still loads on the stage's worker. Changing
+    /// the rate prepares the new stages the same way.
+    pub(crate) fn prepare_binaural_stage(&mut self) {
+        use crate::binaural::HrirSource;
+        use crate::live_params::OutputMode;
+        use std::sync::atomic::Ordering;
+        let live = self.control.live.read();
+        let binaural = &live.binaural;
+        if let HrirSource::Brir(path) = &binaural.hrir_source
+            && binaural.output_mode == OutputMode::Binaural
+        {
+            let ready = self.brir.prepare(
+                path,
+                &cascade::brir_load_options(binaural),
+                self.control.brir_file_generation.load(Ordering::Acquire),
+                self.control.active_topology().speaker_layout.num_speakers(),
             );
+            // The topology on the room's own loudspeakers now, as the layout
+            // follower would publish it after the first frame: the speaker
+            // stage builds its bands once, for it, and the room's measured
+            // levels apply from the first block. A rebuild already running
+            // is not waited for: whoever runs it sees to the room as well.
+            if ready && !self.control.recomputing.load(Ordering::Acquire) {
+                layout_follower::follow(&self.control);
+            }
         }
+        self.binaural.prepare(
+            &binaural.hrir_source,
+            binaural.head_radius_m,
+            binaural.diffuse_field_eq,
+            self.control.hrir_file_generation.load(Ordering::Acquire),
+        );
     }
 
     /// With synchronous builds (offline renders): load the BRIR set a

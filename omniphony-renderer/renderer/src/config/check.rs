@@ -510,6 +510,10 @@ fn check_known(config: &Config) -> Result<(), String> {
                 "hrtf_grid_cache",
                 binaural.hrtf_grid_cache.as_ref().map(|s| &s.extra),
             ),
+            (
+                "kemar_grid_cache",
+                binaural.kemar_grid_cache.as_ref().map(|s| &s.extra),
+            ),
         ] {
             if let Some(extra) = extra {
                 known(&format!("{at}.{section}"), extra)?;
@@ -599,6 +603,8 @@ mod tests {
              hrir_source: sofa\n    hrtf_sofa_path: '{sofa}'\n    \
              hrtf_grid_cache:\n      path: '/cache/set-{{khz}}.grid'\n      \
              diffuse_field_eq: true\n    \
+             kemar_grid_cache:\n      path: '/cache/built-in/kemar-{{khz}}.grid'\n      \
+             diffuse_field_eq: true\n    \
              diffuse_field_eq: true\n    \
              reverb: {{ enabled: true, level: 0.10 }}\n    \
              reflections: {{ enabled: false }}\n"
@@ -687,6 +693,10 @@ mod tests {
       zz: 1
     hrtf_grid_cache:
       path: /cache/set.grid
+      diffuse_field_eq: true
+      zz: 1
+    kemar_grid_cache:
+      path: /cache/kemar.grid
       diffuse_field_eq: true
       zz: 1
 ";

@@ -31,6 +31,7 @@
 
 pub mod brir;
 pub mod brir_stage;
+pub mod checksum;
 pub mod convolver;
 pub mod diffuse_field;
 pub mod grid_cache;
@@ -585,11 +586,16 @@ struct HrirRequest {
     head_radius_m: f32,
     diffuse_field_eq: bool,
     file_generation: u64,
+    /// A session starts on this grid while its host waits
+    /// ([`BinauralRenderer::prepare`]): of a SOFA set, whose grid can take
+    /// seconds to build, only the grid the host keeps is made, else the
+    /// embedded KEMAR set's.
+    at_start: bool,
 }
 
 /// Receives each build's [`HrirStatus`]; the renderer's owner wires it to the
-/// state broadcast. Called on the rebuild worker (or, for the initial grid,
-/// on the constructing thread), never on the audio thread.
+/// state broadcast. Called on the rebuild worker (or, for a session's first
+/// grid, on the thread that prepares it), never on the audio thread.
 pub type HrirStatusSink = crate::stage_worker::StatusSink<HrirStatus>;
 
 /// An HRIR grid together with the source it was built from.
@@ -625,6 +631,22 @@ impl Grid {
             error: self.error.clone(),
         }
     }
+
+    /// Whether this is the grid a request for `source` with this head,
+    /// equalisation and file generation builds. The head counts only for a
+    /// parametric source, the file generation only for a SOFA set.
+    fn is_for(
+        &self,
+        source: &HrirSource,
+        head_radius_mm: u16,
+        diffuse_field_eq: bool,
+        file_generation: u64,
+    ) -> bool {
+        *source == self.requested
+            && (!source.uses_head_radius() || head_radius_mm == self.head_radius_mm)
+            && diffuse_field_eq == self.diffuse_field_eq
+            && (!matches!(source, HrirSource::Sofa(_)) || file_generation == self.file_generation)
+    }
 }
 
 /// What the audio thread hands back to be freed on the reclaimer's thread.
@@ -644,25 +666,70 @@ enum Retired {
 /// Builds the grids ([`BinauralRenderer::ensure_source`]).
 struct GridBuilder {
     sample_rate: u32,
-    /// Where the host keeps a SOFA set's finished grid between sessions.
+    /// Where the host keeps finished grids between sessions.
     caches: GridCaches,
 }
 
 impl GridBuilder {
     /// The grid `request` asks for, its status reported to `sink` before it
     /// is handed over, so the status is never behind what is convolved.
-    fn grid(&self, request: HrirRequest, stores: &StoreRoot, sink: &HrirStatusSink) -> Grid {
-        let mut grid = BinauralRenderer::build_grid(
-            request.source,
-            request.head_radius_m,
-            request.diffuse_field_eq,
-            self.sample_rate,
-            stores,
-            &self.caches,
-        );
+    fn grid(&self, mut request: HrirRequest, stores: &StoreRoot, sink: &HrirStatusSink) -> Grid {
+        let mut kept = None;
+        if request.at_start
+            && let HrirSource::Sofa(path) = &request.source
+        {
+            kept = self.kept_sofa_set(path, request.diffuse_field_eq, stores);
+            if kept.is_none() {
+                request.source = HrirSource::SafKemar;
+            }
+        }
+        let mut grid = match kept {
+            Some(set) => Grid {
+                requested: request.source.clone(),
+                head_radius_mm: head_radius_key(request.head_radius_m),
+                diffuse_field_eq: request.diffuse_field_eq,
+                file_generation: 0,
+                effective: request.source,
+                error: None,
+                set,
+            },
+            None => BinauralRenderer::build_grid(
+                request.source,
+                request.head_radius_m,
+                request.diffuse_field_eq,
+                self.sample_rate,
+                stores,
+                &self.caches,
+            ),
+        };
         grid.file_generation = request.file_generation;
         sink(grid.status());
         grid
+    }
+
+    /// The grid the host keeps of the SOFA set at `path`, when its file
+    /// serves the session and holds this engine's grid of that set; `None`
+    /// otherwise, having built nothing and written nothing. Identifying the
+    /// set reads its file (tens of milliseconds for a large set), and only
+    /// when a grid is kept for the rate to compare it with.
+    fn kept_sofa_set(
+        &self,
+        path: &str,
+        diffuse_field_eq: bool,
+        stores: &StoreRoot,
+    ) -> Option<HrirSet> {
+        let cache = self.caches.sofa(self.sample_rate, diffuse_field_eq)?;
+        let file = cache.file(self.sample_rate);
+        if path.trim().is_empty() || !file.is_file() {
+            return None;
+        }
+        let sofa = measured::read_hrtf_file(path, stores).ok()?;
+        let set = cache.load_of(self.sample_rate, source_id::SourceId::of(&sofa))?;
+        log::info!(
+            "binaural: HRIR grid of '{path}' from {}, from the start",
+            file.display()
+        );
+        Some(set)
     }
 }
 
@@ -688,7 +755,9 @@ impl StageBuilder for GridBuilder {
 /// channels of a frame to interleaved stereo.
 pub struct BinauralRenderer {
     sample_rate: u32,
-    hrir: Box<Grid>,
+    /// The grid convolved; `None` until the first is built - see
+    /// [`Self::unbuilt`] and [`Self::prepare`].
+    hrir: Option<Box<Grid>>,
     /// HRIR source last *requested* (the active grid may briefly lag it while
     /// the worker builds — see [`Self::ensure_source`]).
     source: HrirSource,
@@ -764,69 +833,60 @@ impl BinauralRenderer {
     }
 
     /// A renderer that reports every HRIR build's [`HrirStatus`] to `sink`,
-    /// its initial grid built with `diffuse_field_eq`: the value the live
-    /// parameters hold, so the first frame does not rebuild it.
+    /// with the grid of the default source built with `diffuse_field_eq`:
+    /// usable at once.
     pub fn with_status_sink(
         sample_rate: u32,
         diffuse_field_eq: bool,
         sink: HrirStatusSink,
     ) -> Self {
-        Self::with_grid_caches(sample_rate, diffuse_field_eq, GridCaches::default(), sink)
-    }
-
-    /// [`Self::with_status_sink`], a SOFA set's finished grid kept between
-    /// sessions in the file `caches` names (see [`grid_cache`]).
-    pub fn with_grid_caches(
-        sample_rate: u32,
-        diffuse_field_eq: bool,
-        caches: GridCaches,
-        sink: HrirStatusSink,
-    ) -> Self {
-        Self::on_worker(
-            sample_rate,
+        let mut renderer = Self::unbuilt(sample_rate, GridCaches::default(), sink);
+        renderer.prepare(
+            &HrirSource::default(),
+            itd::DEFAULT_HEAD_RADIUS_M,
             diffuse_field_eq,
-            caches,
-            sink,
-            StageWorker::with_status_sink,
-        )
+            0,
+        );
+        renderer
     }
 
-    /// [`Self::with_grid_caches`] on the worker `start` makes of the builder
-    /// and the sink.
+    /// A renderer that reports every HRIR build's [`HrirStatus`] to `sink`,
+    /// with no grid built yet: [`Self::prepare`] builds the one a session
+    /// starts on, once the host knows what the session asks for. Finished
+    /// grids are kept between sessions in the files `caches` names (see
+    /// [`grid_cache`]).
+    ///
+    /// For a host that seeds its settings after the renderer exists, which
+    /// every engine host does: a grid built here would be built from the
+    /// defaults, and a session that asks for another source, a kept grid or
+    /// another equalisation would pay for a build it then replaces. A host
+    /// that never prepares gets the grid built on the calling thread of the
+    /// first [`Self::ensure_source`] instead; until a grid is built,
+    /// [`Self::render_frame`] renders nothing.
+    pub fn unbuilt(sample_rate: u32, caches: GridCaches, sink: HrirStatusSink) -> Self {
+        Self::on_worker(sample_rate, caches, sink, StageWorker::with_status_sink)
+    }
+
+    /// [`Self::unbuilt`] on the worker `start` makes of the builder and the
+    /// sink.
     fn on_worker(
         sample_rate: u32,
-        diffuse_field_eq: bool,
         caches: GridCaches,
         sink: HrirStatusSink,
         start: impl FnOnce(GridBuilder, HrirStatusSink) -> StageWorker<GridBuilder>,
     ) -> Self {
-        let source = HrirSource::default();
-        // The initial (default) grid is built synchronously: `new` runs on
-        // a control thread, and the renderer must be usable immediately.
-        // Later builds (allocations, provider renders, SOFA file I/O) must
-        // never run on the audio thread: they are the worker's.
-        let head_radius_m = itd::DEFAULT_HEAD_RADIUS_M;
         let builder = GridBuilder {
             sample_rate,
             caches,
         };
-        let initial = Box::new(builder.grid(
-            HrirRequest {
-                source: source.clone(),
-                head_radius_m,
-                diffuse_field_eq,
-                file_generation: 0,
-            },
-            // The default source reads no file.
-            &StoreRoot::default(),
-            &sink,
-        ));
         Self {
             sample_rate,
-            hrir: initial,
-            source,
-            head_radius_mm: head_radius_key(head_radius_m),
-            diffuse_field_eq,
+            hrir: None,
+            // What `prepare` (or the first `ensure_source`) compares against:
+            // the defaults, with no grid behind them yet.
+            source: HrirSource::default(),
+            head_radius_mm: head_radius_key(itd::DEFAULT_HEAD_RADIUS_M),
+            diffuse_field_eq: crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ,
             file_generation: 0,
             request_due: false,
             held_back: false,
@@ -872,7 +932,7 @@ impl BinauralRenderer {
     /// its low-pass: the live level over the set's bass.
     #[cfg(test)]
     pub(crate) fn lfe_ear_gain(&self) -> f32 {
-        self.lfe_gain.linear() * self.hrir.set.bass_gain()
+        self.lfe_gain.linear() * self.grid().set.bass_gain()
     }
 
     /// The LFE's level in each ear over a main channel's bass, in dB: the
@@ -923,6 +983,7 @@ impl BinauralRenderer {
     }
 
     /// Bumped by every grid swap: tells a caller whether a call built one.
+    #[cfg(test)]
     pub(crate) fn grid_generation(&self) -> u32 {
         self.hrir_generation
     }
@@ -930,19 +991,27 @@ impl BinauralRenderer {
     /// Whether the grid being convolved is diffuse-field equalised.
     #[cfg(test)]
     pub(crate) fn grid_diffuse_field_eq(&self) -> bool {
-        self.hrir.diffuse_field_eq
+        self.grid().diffuse_field_eq
     }
 
     /// The source the grid being convolved was requested with.
     #[cfg(test)]
     pub(crate) fn grid_source(&self) -> &HrirSource {
-        &self.hrir.requested
+        &self.grid().requested
     }
 
     /// Identity of the active HRIR grid (tests observe the async swap with it).
     #[cfg(test)]
     fn hrir_grid_id(&self) -> usize {
-        &raw const *self.hrir as usize
+        self.hrir
+            .as_deref()
+            .map_or(0, |grid| &raw const *grid as usize)
+    }
+
+    /// The grid convolved (tests read its kernels and sources).
+    #[cfg(test)]
+    fn grid(&self) -> &Grid {
+        self.hrir.as_deref().expect("a grid is built")
     }
 
     /// Look bare SOFA names up in `stores`: the engine's own HRTF store.
@@ -956,24 +1025,33 @@ impl BinauralRenderer {
     /// [`Self::ensure_source`] hands a request to the rebuild worker and keeps
     /// rendering with the previous grid until the result lands, so "requested"
     /// and "live" are genuinely different questions. Anything that must
-    /// attribute its output to a specific HRIR set has to wait on this.
+    /// attribute its output to a specific HRIR set has to wait on this. An
+    /// unbuilt renderer waits for nothing: none was requested yet, and the
+    /// first request builds the start-up grid before it returns.
     pub fn rebuild_pending(&self) -> bool {
-        self.held_back || !self.is_requested(&self.hrir)
+        self.held_back
+            || self
+                .hrir
+                .as_deref()
+                .is_some_and(|grid| !self.is_requested(grid))
     }
 
     /// Whether `grid` is the one last requested.
     fn is_requested(&self, grid: &Grid) -> bool {
-        self.source == grid.requested
-            && (!self.source.uses_head_radius() || self.head_radius_mm == grid.head_radius_mm)
-            && self.diffuse_field_eq == grid.diffuse_field_eq
-            && (!matches!(self.source, HrirSource::Sofa(_))
-                || self.file_generation == grid.file_generation)
+        grid.is_for(
+            &self.source,
+            self.head_radius_mm,
+            self.diffuse_field_eq,
+            self.file_generation,
+        )
     }
 
     /// Build the grid for `requested`, through the host's `caches` where they
     /// serve the session. A SOFA source that cannot be loaded falls back to
     /// the embedded KEMAR set; the grid then records both sources and the
-    /// reason, for [`HrirStatus`].
+    /// reason, for [`HrirStatus`]. Wherever the grid is the embedded set's -
+    /// asked for, a room's direct path, or that fallback - it is
+    /// [`Self::kemar_set`]'s.
     fn build_grid(
         requested: HrirSource,
         head_radius_m: f32,
@@ -982,6 +1060,7 @@ impl BinauralRenderer {
         stores: &StoreRoot,
         caches: &GridCaches,
     ) -> Grid {
+        let kemar = || Self::kemar_set(diffuse_field_eq, sample_rate, caches);
         let (set, effective, error) = match &requested {
             HrirSource::Sofa(path) => {
                 let cache = caches.sofa(sample_rate, diffuse_field_eq);
@@ -997,32 +1076,15 @@ impl BinauralRenderer {
                         log::warn!(
                             "binaural: SOFA source '{path}' unavailable ({reason}); falling back to SAF KEMAR"
                         );
-                        (
-                            Self::build_hrir(
-                                &HrirSource::SafKemar,
-                                head_radius_m,
-                                diffuse_field_eq,
-                                sample_rate,
-                            ),
-                            HrirSource::SafKemar,
-                            Some(reason),
-                        )
+                        (kemar(), HrirSource::SafKemar, Some(reason))
                     }
                 }
             }
             // A room response is rendered by the cascaded BRIR stage, which
             // reports its own load status; the direct path's grid is the
             // embedded set meanwhile, and that is not an error.
-            HrirSource::Brir(_) => (
-                Self::build_hrir(
-                    &HrirSource::SafKemar,
-                    head_radius_m,
-                    diffuse_field_eq,
-                    sample_rate,
-                ),
-                HrirSource::SafKemar,
-                None,
-            ),
+            HrirSource::Brir(_) => (kemar(), HrirSource::SafKemar, None),
+            HrirSource::SafKemar => (kemar(), HrirSource::SafKemar, None),
             other => (
                 Self::build_hrir(other, head_radius_m, diffuse_field_eq, sample_rate),
                 other.clone(),
@@ -1070,13 +1132,45 @@ impl BinauralRenderer {
                 freq_scale: *freq_scale_pct as f32 / 100.0,
                 head_radius_m,
             }),
-            HrirSource::SafKemar | HrirSource::Brir(_) => {
+            // The embedded set's grid comes through `kemar_set`, and a SOFA
+            // set's through `build_grid`, which owns the store and the
+            // fallback: never asked of this one.
+            HrirSource::SafKemar | HrirSource::Brir(_) | HrirSource::Sofa(_) => {
                 build(&*MeasuredHrirData::saf_kemar_shared(sample_rate))
             }
-            // Loaded by `build_grid`, which owns the store and the fallback;
-            // never asked of this one.
-            HrirSource::Sofa(_) => build(&*MeasuredHrirData::saf_kemar_shared(sample_rate)),
         }
+    }
+
+    /// The embedded KEMAR set's grid at `sample_rate`. Where the host names a
+    /// file for it that serves the session: the grid the file keeps when that
+    /// is this engine's grid of the embedded set, else the grid built, which
+    /// the file then keeps. Building it parses and resamples the embedded
+    /// measurements and interpolates the grid - hundreds of milliseconds on
+    /// a small ARM board, at every session start - where reading it takes a
+    /// few. A file that cannot be written costs nothing but the next build.
+    fn kemar_set(diffuse_field_eq: bool, sample_rate: u32, caches: &GridCaches) -> HrirSet {
+        let build = || {
+            HrirSet::build(
+                &*MeasuredHrirData::saf_kemar_shared(sample_rate),
+                sample_rate,
+                diffuse_field_eq,
+            )
+        };
+        let Some(cache) = caches.kemar(sample_rate, diffuse_field_eq) else {
+            return build();
+        };
+        let source = measured::saf_kemar_id();
+        let file = cache.file(sample_rate);
+        if let Some(set) = cache.load_of(sample_rate, source) {
+            log::info!("binaural: KEMAR grid from {}", file.display());
+            return set;
+        }
+        let set = build();
+        match cache.store_of(sample_rate, source, &set) {
+            Ok(()) => log::info!("binaural: KEMAR grid kept in {}", file.display()),
+            Err(e) => log::warn!("binaural: KEMAR grid not kept in {}: {e}", file.display()),
+        }
+        set
     }
 
     /// Load through the [`grid_cache::GridCache`] that serves the session:
@@ -1167,6 +1261,72 @@ impl BinauralRenderer {
         Err("SOFA support not built into this renderer (enable the 'sofa' feature)".to_string())
     }
 
+    /// Build the grid a session starts on now, on the calling thread, and
+    /// make it the one convolved: the grid of `source` with this head,
+    /// equalisation and file generation, read from the host's grid files
+    /// where they hold it (see [`grid_cache`]). A SOFA set starts on the grid
+    /// the host keeps of it when the file holds it - read in milliseconds,
+    /// the set heard from the first block - and otherwise on the embedded
+    /// set, its own grid, which can take seconds to build, left to the
+    /// rebuild worker once the first frame asks for it; with synchronous
+    /// builds there is no worker to wait for, and it is built here. A no-op
+    /// when the grid it would start on is already the one convolved.
+    ///
+    /// For a host's control thread, once its settings are seeded and before
+    /// the first frame: the session then starts on its own grid, at its own
+    /// level, instead of a default one replaced a moment later. The build
+    /// allocates and may read files: never on the audio thread.
+    pub fn prepare(
+        &mut self,
+        source: &HrirSource,
+        head_radius_m: f32,
+        diffuse_field_eq: bool,
+        file_generation: u64,
+    ) {
+        let synchronous = self.worker.builds_synchronously();
+        let at_start = !synchronous;
+        let radius_mm = head_radius_key(head_radius_m);
+        self.head_radius_mm = radius_mm;
+        self.diffuse_field_eq = diffuse_field_eq;
+        self.file_generation = file_generation;
+        self.request_due = false;
+        self.held_back = false;
+        let starts_on = |grid: &Grid| {
+            let is_for = |source: &HrirSource| {
+                grid.is_for(source, radius_mm, diffuse_field_eq, file_generation)
+            };
+            is_for(source)
+                || (at_start
+                    && matches!(source, HrirSource::Sofa(_))
+                    && is_for(&HrirSource::SafKemar))
+        };
+        if let Some(grid) = self.hrir.as_deref().filter(|grid| starts_on(grid)) {
+            self.source = grid.requested.clone();
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        self.worker.set_synchronous_builds(true);
+        let _built = self.worker.request(|| HrirRequest {
+            source: source.clone(),
+            head_radius_m,
+            diffuse_field_eq,
+            file_generation,
+            at_start,
+        });
+        if let Some(grid) = self.worker.take() {
+            log::info!(
+                "binaural: start-up grid {} at {} Hz{} ready in {} ms",
+                grid.effective.as_str(),
+                self.sample_rate,
+                if diffuse_field_eq { ", equalised" } else { "" },
+                t0.elapsed().as_millis()
+            );
+            self.source = grid.requested.clone();
+            self.install_grid(grid);
+        }
+        self.worker.set_synchronous_builds(synchronous);
+    }
+
     /// Track the requested HRIR source and head radius. Called once per frame from the audio
     /// thread; the steady-state cost is one compare plus a few atomic loads. On
     /// an actual change it only pushes a request to the rebuild worker — the
@@ -1179,6 +1339,10 @@ impl BinauralRenderer {
     /// replaced goes to the reclaimer, and while that thread is behind the
     /// renderer keeps the grid it has and holds the change back, rather than
     /// run out of room for what it replaces.
+    ///
+    /// A renderer whose host did not [`prepare`](Self::prepare) it has no
+    /// grid on its first call: that call builds the start-up grid here, as
+    /// `prepare` would have, before it goes on as any other.
     pub fn ensure_source(
         &mut self,
         source: &HrirSource,
@@ -1186,6 +1350,9 @@ impl BinauralRenderer {
         diffuse_field_eq: bool,
         file_generation: u64,
     ) {
+        if self.hrir.is_none() {
+            self.prepare(source, head_radius_m, diffuse_field_eq, file_generation);
+        }
         // The head radius only matters to the parametric sources: a measured
         // set was measured on its own head, and a live radius tweak must not
         // rebuild it for nothing.
@@ -1225,6 +1392,7 @@ impl BinauralRenderer {
                 head_radius_m,
                 diffuse_field_eq,
                 file_generation,
+                at_start: false,
             });
             // A synchronous build is there already.
             self.take_grid();
@@ -1239,15 +1407,21 @@ impl BinauralRenderer {
         let Some(grid) = self.worker.take() else {
             return;
         };
-        let replaced = if self.is_requested(&grid) {
-            // Invalidates every channel's cached lattice direction at once —
-            // the new grid answers differently for the same key.
-            self.hrir_generation = self.hrir_generation.wrapping_add(1);
-            std::mem::replace(&mut self.hrir, grid)
+        if self.is_requested(&grid) {
+            self.install_grid(grid);
         } else {
-            grid
-        };
-        self.worker.retire(Retired::Grid(replaced));
+            self.worker.retire(Retired::Grid(grid));
+        }
+    }
+
+    /// Make `grid` the one convolved from this frame on.
+    fn install_grid(&mut self, grid: Box<Grid>) {
+        // Invalidates every channel's cached lattice direction at once —
+        // the new grid answers differently for the same key.
+        self.hrir_generation = self.hrir_generation.wrapping_add(1);
+        if let Some(replaced) = self.hrir.replace(grid) {
+            self.worker.retire(Retired::Grid(replaced));
+        }
     }
 
     /// Render one frame to interleaved stereo.
@@ -1292,6 +1466,11 @@ impl BinauralRenderer {
         if sample_length == 0 || (input_channel_count == 0 && extra.is_none()) {
             return;
         }
+        // No grid yet (an unbuilt renderer nothing prepared): nothing to
+        // render with.
+        let Some(grid) = self.hrir.as_deref() else {
+            return;
+        };
         // The extra source gets a DSP slot of its own — its convolvers, delay
         // lines and reflection bank persist across blocks like any channel's,
         // and that continuity is what lets it move without clicking.
@@ -1354,7 +1533,7 @@ impl BinauralRenderer {
         let mut ear_r = [0.0f32; EAR_RUN];
         // The direct (LFE) feed into each ear: the live level over the set's
         // own bass (see [`lfe`]). Once per frame.
-        let lfe_ear_gain = self.lfe_gain.linear() * self.hrir.set.bass_gain();
+        let lfe_ear_gain = self.lfe_gain.linear() * grid.set.bass_gain();
         let lfe_settle = lfe::settle_samples(self.sample_rate);
         self.lfe_bus.clear();
         self.lfe_bus.resize(sample_length, 0.0);
@@ -1558,7 +1737,7 @@ impl BinauralRenderer {
                 // loop for the block (one dot product instead of two).
                 let dir = (
                     self.hrir_generation,
-                    self.hrir.set.quantize_direction(
+                    grid.set.quantize_direction(
                         az_rad.to_degrees(),
                         el_rad.to_degrees(),
                         hrir_update_lattice.subdiv(),
@@ -1566,12 +1745,12 @@ impl BinauralRenderer {
                 );
                 if dsp.last_dir != Some(dir) {
                     dsp.last_dir = Some(dir);
-                    self.hrir.set.at_key(dir.1, &mut self.hrir_scratch);
+                    grid.set.at_key(dir.1, &mut self.hrir_scratch);
                     // Kernel changes (moving object / head) crossfade over the
                     // block — capped at HRIR_LEN samples for large offline blocks
                     // — so the transfer function never jumps at a block boundary
                     // (issue #155).
-                    let len = self.hrir.set.len();
+                    let len = grid.set.len();
                     let fade = sample_length.min(len);
                     dsp.conv_l
                         .set_coeffs_smooth(&self.hrir_scratch.left[..len], fade);
@@ -2527,7 +2706,6 @@ mod tests {
         let mut queue = None;
         let mut r = BinauralRenderer::on_worker(
             48_000,
-            eq,
             GridCaches::default(),
             Arc::new(|_| {}),
             |builder, sink| {
@@ -2538,6 +2716,7 @@ mod tests {
             },
         );
         let mut queue = queue.expect("the queue");
+        r.prepare(&HrirSource::default(), radius, eq, 0);
         // A grid of the worker's, not taken yet: held, or the call that asks
         // for it could take it.
         let held = r.hold_builds();
@@ -2638,7 +2817,7 @@ mod tests {
             r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
         }
         assert!(!r.request_due);
-        assert_eq!(r.hrir.head_radius_mm, head_radius_key(radius));
+        assert_eq!(r.grid().head_radius_mm, head_radius_key(radius));
     }
 
     /// With synchronous builds (offline renders) the requested grid is built
@@ -2677,25 +2856,440 @@ mod tests {
         assert_ne!(r.hrir_grid_id(), g1);
     }
 
-    /// A renderer whose host keeps a SOFA set's grid in `cache`.
-    #[cfg(all(feature = "sofa", unix))]
-    fn keeping_grids(sample_rate: u32, cache: &grid_cache::GridCache) -> BinauralRenderer {
+    /// The files a host names for a SOFA set's grid and the embedded set's.
+    fn keeping(
+        sofa: Option<&grid_cache::GridCache>,
+        kemar: Option<&grid_cache::GridCache>,
+    ) -> GridCaches {
+        let named = |cache: &grid_cache::GridCache| crate::config::HrtfGridCacheConfig {
+            path: cache.path.clone(),
+            sample_rate: cache.sample_rate,
+            diffuse_field_eq: cache.diffuse_field_eq,
+            extra: Default::default(),
+        };
         let caches = GridCaches::default();
         caches.seed(Some(&crate::config::BinauralConfig {
-            hrtf_grid_cache: Some(crate::config::HrtfGridCacheConfig {
-                path: cache.path.clone(),
-                sample_rate: cache.sample_rate,
-                diffuse_field_eq: cache.diffuse_field_eq,
-                extra: Default::default(),
-            }),
+            hrtf_grid_cache: sofa.map(named),
+            kemar_grid_cache: kemar.map(named),
             ..Default::default()
         }));
-        BinauralRenderer::with_grid_caches(
-            sample_rate,
-            crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ,
-            caches,
-            Arc::new(|_| {}),
-        )
+        caches
+    }
+
+    /// A sink that keeps every status reported, and the list it keeps them in.
+    fn status_log() -> (
+        HrirStatusSink,
+        std::sync::Arc<std::sync::Mutex<Vec<HrirStatus>>>,
+    ) {
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<HrirStatus>>> = Default::default();
+        let sink: HrirStatusSink = {
+            let seen = std::sync::Arc::clone(&seen);
+            std::sync::Arc::new(move |st| seen.lock().unwrap().push(st))
+        };
+        (sink, seen)
+    }
+
+    /// One block of a mono source straight ahead: the stereo it renders.
+    fn render_ahead(r: &mut BinauralRenderer) -> Vec<f32> {
+        let n = 1024;
+        let input = vec![0.5f32; n];
+        let mut out = vec![0.0f32; n * 2];
+        r.render_frame(
+            &input,
+            1,
+            n,
+            &dry_params(),
+            &[[0.0, 1.0, 0.0]],
+            &[ChannelGain::flat(1.0)],
+            &[],
+            None,
+            &mut out,
+        );
+        out
+    }
+
+    /// The embedded set's grid as a session at `rate` builds it.
+    fn kemar_built(rate: u32, eq: bool) -> Vec<u8> {
+        HrirSet::build(&*MeasuredHrirData::saf_kemar_shared(rate), rate, eq).to_bytes()
+    }
+
+    /// A fresh, empty directory for one test.
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("hrir-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// An unbuilt renderer builds nothing and renders nothing until it is
+    /// prepared; prepared, it convolves the grid it was prepared for, with
+    /// that equalisation, and neither preparing it again nor a first frame
+    /// asking for the same builds anything more.
+    #[test]
+    fn an_unbuilt_renderer_starts_on_the_grid_it_is_prepared_for() {
+        let (sink, seen) = status_log();
+        let mut r = BinauralRenderer::unbuilt(48_000, GridCaches::default(), sink);
+        assert_eq!(r.hrir_grid_id(), 0, "no grid");
+        assert!(!r.rebuild_pending(), "nothing is asked for yet");
+        assert!(seen.lock().unwrap().is_empty(), "nothing built");
+        assert!(
+            render_ahead(&mut r).iter().all(|&s| s == 0.0),
+            "nothing to render with: silence"
+        );
+
+        r.prepare(&HrirSource::SafKemar, itd::DEFAULT_HEAD_RADIUS_M, true, 0);
+        let grid = r.hrir_grid_id();
+        assert_ne!(grid, 0);
+        assert!(!r.rebuild_pending());
+        assert!(r.grid().diffuse_field_eq, "the session's equalisation");
+        assert_eq!(r.grid().set.to_bytes(), kemar_built(48_000, true));
+        assert_eq!(seen.lock().unwrap().len(), 1, "reported once");
+
+        r.prepare(&HrirSource::SafKemar, itd::DEFAULT_HEAD_RADIUS_M, true, 0);
+        r.ensure_source(&HrirSource::SafKemar, itd::DEFAULT_HEAD_RADIUS_M, true, 0);
+        assert_eq!(r.hrir_grid_id(), grid, "the same grid convolves");
+        assert!(!r.rebuild_pending());
+        assert_eq!(seen.lock().unwrap().len(), 1, "nothing built again");
+        assert!(render_ahead(&mut r).iter().any(|&s| s != 0.0), "it renders");
+
+        // Prepared for other settings, it builds their grid in place.
+        r.prepare(&HrirSource::SafKemar, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
+        assert_ne!(r.hrir_grid_id(), grid);
+        assert!(!r.grid().diffuse_field_eq && !r.rebuild_pending());
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    /// The renderer a host never prepares builds its start-up grid on the
+    /// first call that asks for one, in place even without synchronous
+    /// builds: there is nothing to render with until it has one.
+    #[test]
+    fn the_first_call_of_an_unprepared_renderer_builds_its_grid_in_place() {
+        let mut r = BinauralRenderer::unbuilt(48_000, GridCaches::default(), Arc::new(|_| {}));
+        r.ensure_source(&HrirSource::Synthetic, 0.09, false, 0);
+        assert_ne!(r.hrir_grid_id(), 0);
+        assert!(!r.rebuild_pending(), "live on the call");
+        assert_eq!(r.grid().requested, HrirSource::Synthetic);
+        assert_eq!(r.grid().head_radius_mm, 90, "with the head asked for");
+        // `new` is a renderer prepared for the defaults, as before.
+        let r = BinauralRenderer::new(48_000);
+        assert_eq!(r.grid().requested, HrirSource::default());
+        assert_eq!(
+            r.grid().diffuse_field_eq,
+            crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ
+        );
+        assert!(!r.rebuild_pending());
+    }
+
+    /// A room starts on the embedded set, its direct path, without reading
+    /// its file: a missing one is the BRIR stage's to report, and a first
+    /// frame asking for the same room builds nothing more.
+    #[test]
+    fn a_room_starts_on_the_embedded_set_as_its_direct_path() {
+        let room = HrirSource::Brir("/nonexistent/room.room".into());
+        let (sink, seen) = status_log();
+        let mut r = BinauralRenderer::unbuilt(48_000, GridCaches::default(), sink);
+        r.prepare(&room, itd::DEFAULT_HEAD_RADIUS_M, true, 0);
+        assert_eq!(r.grid().requested, room);
+        assert_eq!(r.grid().effective, HrirSource::SafKemar);
+        assert_eq!(r.grid().error, None, "not an error");
+        assert_eq!(r.grid().set.to_bytes(), kemar_built(48_000, true));
+        let grid = r.hrir_grid_id();
+        r.ensure_source(&room, itd::DEFAULT_HEAD_RADIUS_M, true, 0);
+        assert_eq!(r.hrir_grid_id(), grid);
+        assert!(!r.rebuild_pending());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// A SOFA set whose grid is not kept, which can take seconds to build,
+    /// is not built on the preparing thread: the session starts on the
+    /// embedded set with its own equalisation, and the first frame hands the
+    /// set to the worker, whose grid then lands.
+    #[cfg(feature = "sofa")]
+    #[test]
+    fn a_sofa_set_starts_on_the_embedded_set_and_lands_from_the_worker() {
+        let sofa =
+            HrirSource::Sofa(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/sofa/tester.sofa").into());
+        let mut r = BinauralRenderer::unbuilt(48_000, GridCaches::default(), Arc::new(|_| {}));
+        r.prepare(&sofa, itd::DEFAULT_HEAD_RADIUS_M, true, 7);
+        assert_eq!(r.grid().requested, HrirSource::SafKemar);
+        assert_eq!(r.grid().effective, HrirSource::SafKemar);
+        assert!(r.grid().diffuse_field_eq);
+        let stand_in = r.hrir_grid_id();
+        r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, true, 7);
+        assert!(r.rebuild_pending(), "handed to the worker");
+        assert_eq!(r.hrir_grid_id(), stand_in, "the stand-in renders meanwhile");
+        // A hang's deadline, not a speed's: the worker is SCHED_IDLE, and runs
+        // only once the rest of a loaded test run leaves a core free.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        while r.rebuild_pending() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, true, 7);
+        }
+        assert!(!r.rebuild_pending(), "the set lands");
+        assert_eq!(r.grid().effective, sofa);
+        assert_eq!(r.grid().file_generation, 7);
+
+        // Built on the requesting call, there is no worker to wait for: the
+        // session starts on the set itself, with one build.
+        let (sink, seen) = status_log();
+        let mut r = BinauralRenderer::unbuilt(48_000, GridCaches::default(), sink);
+        r.set_synchronous_builds(true);
+        r.prepare(&sofa, itd::DEFAULT_HEAD_RADIUS_M, true, 7);
+        assert_eq!(r.grid().effective, sofa);
+        assert!(!r.rebuild_pending());
+        r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, true, 7);
+        assert_eq!(seen.lock().unwrap().len(), 1, "one build");
+    }
+
+    /// A SOFA set whose grid the host keeps starts on that grid: read while
+    /// preparing, the set heard from the first block, the same kernels a
+    /// build from the file makes, and nothing handed to the worker - neither
+    /// preparing again nor the frames that follow build anything more.
+    #[cfg(feature = "sofa")]
+    #[test]
+    fn a_sofa_set_whose_grid_is_kept_starts_on_it() {
+        let dir = scratch_dir("sofa-kept-start");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/sofa/tester.sofa");
+        let sofa = HrirSource::Sofa(path.into());
+        let cache = grid_cache::GridCache {
+            path: dir.join("hrtf{khz}.grid"),
+            sample_rate: None,
+            diffuse_field_eq: true,
+        };
+        assert_eq!(
+            BinauralRenderer::prepare_grid_cache(path, &cache, 48_000).unwrap(),
+            grid_cache::Prepared::Built
+        );
+        let kept = std::fs::read(dir.join("hrtf48.grid")).unwrap();
+
+        let (sink, seen) = status_log();
+        let mut r = BinauralRenderer::unbuilt(48_000, keeping(Some(&cache), None), sink);
+        r.prepare(&sofa, itd::DEFAULT_HEAD_RADIUS_M, true, 3);
+        assert_eq!(r.grid().requested, sofa);
+        assert_eq!(r.grid().effective, sofa);
+        assert_eq!(r.grid().error, None);
+        assert_eq!(r.grid().file_generation, 3);
+        assert!(r.grid().diffuse_field_eq);
+        assert!(!r.rebuild_pending(), "nothing left to build");
+        let id = r.hrir_grid_id();
+        r.prepare(&sofa, itd::DEFAULT_HEAD_RADIUS_M, true, 3);
+        assert_eq!(r.hrir_grid_id(), id, "prepared again: the same grid");
+        r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, true, 3);
+        assert!(!r.rebuild_pending(), "the first frame asks for nothing");
+        assert!(render_ahead(&mut r).iter().any(|&v| v != 0.0), "it renders");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, true, 3);
+        assert_eq!(r.hrir_grid_id(), id, "no grid landed from the worker");
+        assert_eq!(seen.lock().unwrap().len(), 1, "one status: the start");
+        assert_eq!(std::fs::read(dir.join("hrtf48.grid")).unwrap(), kept);
+
+        let mut built = BinauralRenderer::unbuilt(48_000, GridCaches::default(), Arc::new(|_| {}));
+        built.set_synchronous_builds(true);
+        built.prepare(&sofa, itd::DEFAULT_HEAD_RADIUS_M, true, 3);
+        assert_eq!(
+            r.grid().set.to_bytes(),
+            built.grid().set.to_bytes(),
+            "the kernels the set builds"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A kept grid starts only the session it is for: no file yet, another
+    /// set's grid, a session the file does not serve (rate, equalisation), a
+    /// set whose file is gone, or a kept file that is not whole, each start
+    /// on the embedded set as before, with the set handed to the worker by
+    /// the first frame - and preparing writes nothing.
+    #[cfg(feature = "sofa")]
+    #[test]
+    fn a_kept_grid_starts_only_the_session_it_is_for() {
+        let dir = scratch_dir("sofa-kept-miss");
+        let fixture = |name: &str| format!("{}/tests/sofa/{name}", env!("CARGO_MANIFEST_DIR"));
+        let (one, two) = (fixture("tester.sofa"), fixture("tester2.sofa"));
+        let cache = grid_cache::GridCache {
+            path: dir.join("hrtf.grid"),
+            sample_rate: Some(48_000),
+            diffuse_field_eq: true,
+        };
+        let starts_on = |rate: u32, eq: bool, path: &str| {
+            let sofa = HrirSource::Sofa(path.into());
+            let caches = keeping(Some(&cache), None);
+            let mut r = BinauralRenderer::unbuilt(rate, caches.clone(), Arc::new(|_| {}));
+            r.prepare(&sofa, itd::DEFAULT_HEAD_RADIUS_M, eq, 0);
+            let effective = r.grid().effective.clone();
+            if effective == HrirSource::SafKemar {
+                assert_eq!(r.grid().requested, HrirSource::SafKemar, "{path}");
+                // Without the file here: the worker's build must not write it
+                // while the cases below read it.
+                caches.seed(None);
+                r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, eq, 0);
+                assert!(r.rebuild_pending(), "{path}: handed to the worker");
+            }
+            effective
+        };
+        let kemar = HrirSource::SafKemar;
+
+        assert_eq!(starts_on(48_000, true, &one), kemar, "no file yet");
+        assert!(!cache.path.exists(), "preparing writes nothing");
+
+        BinauralRenderer::prepare_grid_cache(&two, &cache, 48_000).unwrap();
+        let kept = std::fs::read(&cache.path).unwrap();
+        assert_eq!(starts_on(48_000, true, &one), kemar, "another set's grid");
+        assert_eq!(starts_on(48_000, false, &two), kemar, "not equalised");
+        assert_eq!(starts_on(96_000, true, &two), kemar, "another rate");
+        let gone = dir.join("gone.sofa");
+        std::fs::copy(&two, &gone).unwrap();
+        std::fs::remove_file(&gone).unwrap();
+        assert_eq!(starts_on(48_000, true, &gone.display().to_string()), kemar);
+        assert_eq!(
+            starts_on(48_000, true, &two),
+            HrirSource::Sofa(two.as_str().into()),
+            "the set it is for"
+        );
+        assert_eq!(std::fs::read(&cache.path).unwrap(), kept, "left as it was");
+
+        std::fs::write(&cache.path, &kept[..kept.len() / 2]).unwrap();
+        assert_eq!(starts_on(48_000, true, &two), kemar, "cut short");
+        assert_eq!(
+            std::fs::read(&cache.path).unwrap().len(),
+            kept.len() / 2,
+            "preparing does not replace it"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A KEMAR grid cache keeps the embedded set's grid for the sessions it
+    /// serves, one file per rate here: the first session at a rate builds
+    /// and keeps it, every later one reads the same kernels without writing
+    /// it again - with the set selected, as a room's direct path or as a
+    /// failed SOFA set's fallback - and a session it does not serve builds
+    /// as before and leaves the files alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_kemar_grid_cache_keeps_the_embedded_grid_for_the_sessions_it_serves() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch_dir("kemar-cache");
+        let cache = grid_cache::GridCache {
+            path: dir.join("kemar{khz}.grid"),
+            sample_rate: None,
+            diffuse_field_eq: true,
+        };
+        let session = |rate: u32, eq: bool, source: &HrirSource| {
+            let mut r =
+                BinauralRenderer::unbuilt(rate, keeping(None, Some(&cache)), Arc::new(|_| {}));
+            r.prepare(source, itd::DEFAULT_HEAD_RADIUS_M, eq, 0);
+            assert_eq!(r.grid().effective, HrirSource::SafKemar);
+            r.grid().set.to_bytes()
+        };
+        let inode = |name: &str| std::fs::metadata(dir.join(name)).map(|m| m.ino()).ok();
+        let kemar = HrirSource::SafKemar;
+
+        assert_eq!(session(48_000, false, &kemar), kemar_built(48_000, false));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "not served");
+
+        let built = session(48_000, true, &kemar);
+        assert_eq!(built, kemar_built(48_000, true), "the grid it builds");
+        let kept = inode("kemar48.grid").expect("kept");
+        assert!(!dir.join("kemar48.grid.part").exists());
+        assert_eq!(session(48_000, true, &kemar), built, "the same kernels");
+        let room = HrirSource::Brir("/nonexistent/room.room".into());
+        assert_eq!(session(48_000, true, &room), built, "a room's direct path");
+        assert_eq!(inode("kemar48.grid"), Some(kept), "read, not written again");
+
+        // A SOFA set that cannot be loaded falls back to it, through the file.
+        let mut r =
+            BinauralRenderer::unbuilt(48_000, keeping(None, Some(&cache)), Arc::new(|_| {}));
+        r.set_synchronous_builds(true);
+        let missing = HrirSource::Sofa(dir.join("missing.sofa").display().to_string().into());
+        r.ensure_source(&missing, itd::DEFAULT_HEAD_RADIUS_M, true, 0);
+        assert_eq!(r.grid().requested, missing);
+        assert_eq!(r.grid().effective, HrirSource::SafKemar);
+        assert!(r.grid().error.is_some());
+        assert_eq!(r.grid().set.to_bytes(), built);
+        assert_eq!(inode("kemar48.grid"), Some(kept), "the fallback read it");
+
+        assert_eq!(session(96_000, true, &kemar), kemar_built(96_000, true));
+        let at_96 = inode("kemar96.grid").expect("a file per rate");
+        assert_eq!(session(96_000, true, &kemar), kemar_built(96_000, true));
+        assert_eq!(inode("kemar96.grid"), Some(at_96));
+        session(44_100, false, &kemar);
+        assert_eq!(inode("kemar44.grid"), None, "not served: nothing kept");
+        assert_eq!(
+            (inode("kemar48.grid"), inode("kemar96.grid")),
+            (Some(kept), Some(at_96)),
+            "left alone by a session it does not serve"
+        );
+
+        // A cache of one rate serves no other.
+        let one = grid_cache::GridCache {
+            path: dir.join("one.grid"),
+            sample_rate: Some(48_000),
+            ..cache.clone()
+        };
+        let mut r = BinauralRenderer::unbuilt(96_000, keeping(None, Some(&one)), Arc::new(|_| {}));
+        r.prepare(&kemar, itd::DEFAULT_HEAD_RADIUS_M, true, 0);
+        assert!(!one.path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A kept file is played only when it is this engine's grid of the
+    /// embedded set, for this rate and setting, whole: another set's grid,
+    /// another format, a file cut short or not a grid at all is built again
+    /// and replaced, never played. A file that cannot be written costs
+    /// nothing but the build.
+    #[test]
+    fn a_kemar_grid_not_of_this_engine_is_built_again() {
+        let dir = scratch_dir("kemar-stale");
+        let cache = grid_cache::GridCache {
+            path: dir.join("kemar.grid"),
+            sample_rate: Some(48_000),
+            diffuse_field_eq: true,
+        };
+        let session = |cache: &grid_cache::GridCache| {
+            let mut r =
+                BinauralRenderer::unbuilt(48_000, keeping(None, Some(cache)), Arc::new(|_| {}));
+            r.prepare(&HrirSource::SafKemar, itd::DEFAULT_HEAD_RADIUS_M, true, 0);
+            r.grid().set.to_bytes()
+        };
+        let built = kemar_built(48_000, true);
+        assert_eq!(session(&cache), built);
+        let whole = std::fs::read(&cache.path).unwrap();
+        assert_eq!(&whole[..8], b"OMNIGRID");
+        let id = measured::saf_kemar_id().to_bytes();
+        assert_eq!(&whole[20..36], &id, "the embedded set's identity");
+
+        let mut other_set = whole.clone();
+        other_set[28] ^= 1;
+        let mut other_format = whole.clone();
+        other_format[8..12].copy_from_slice(&(grid_cache::GRID_FORMAT + 1).to_le_bytes());
+        let mut other_setting = whole.clone();
+        other_setting[16..20].copy_from_slice(&0u32.to_le_bytes());
+        let mut other_rate = whole.clone();
+        other_rate[12..16].copy_from_slice(&44_100u32.to_le_bytes());
+        for (what, bytes) in [
+            ("another set's grid", other_set),
+            ("another format", other_format),
+            ("another setting", other_setting),
+            ("another rate", other_rate),
+            ("a file cut short", whole[..whole.len() - 4].to_vec()),
+            ("not a grid", b"not a grid at all".to_vec()),
+            ("empty", Vec::new()),
+        ] {
+            std::fs::write(&cache.path, &bytes).unwrap();
+            assert_eq!(session(&cache), built, "{what}: built again");
+            assert_eq!(
+                std::fs::read(&cache.path).unwrap(),
+                whole,
+                "{what}: replaced"
+            );
+        }
+
+        let unwritable = grid_cache::GridCache {
+            path: dir.join("no/such/dir/kemar.grid"),
+            ..cache.clone()
+        };
+        assert_eq!(session(&unwritable), built, "built, and played");
+        assert!(!dir.join("no").exists(), "nothing created");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A session the host's grid cache serves keeps the grid it built from a
@@ -2717,11 +3311,12 @@ mod tests {
             diffuse_field_eq: true,
         };
         let session = |rate: u32, eq: bool| {
-            let mut r = keeping_grids(rate, &cache);
+            let mut r =
+                BinauralRenderer::unbuilt(rate, keeping(Some(&cache), None), Arc::new(|_| {}));
             r.set_synchronous_builds(true);
             r.ensure_source(&source, itd::DEFAULT_HEAD_RADIUS_M, eq, 0);
-            assert_eq!(r.hrir.effective, source);
-            r.hrir.set.to_bytes()
+            assert_eq!(r.grid().effective, source);
+            r.grid().set.to_bytes()
         };
         let inode = || std::fs::metadata(&cache.path).map(|m| m.ino()).ok();
 
@@ -2759,10 +3354,11 @@ mod tests {
             diffuse_field_eq: true,
         };
         let session = |rate: u32, eq: bool| {
-            let mut r = keeping_grids(rate, &cache);
+            let mut r =
+                BinauralRenderer::unbuilt(rate, keeping(Some(&cache), None), Arc::new(|_| {}));
             r.set_synchronous_builds(true);
             r.ensure_source(&source, itd::DEFAULT_HEAD_RADIUS_M, eq, 0);
-            assert_eq!(r.hrir.effective, source);
+            assert_eq!(r.grid().effective, source);
         };
         let inode = |name: &str| std::fs::metadata(dir.join(name)).map(|m| m.ino()).ok();
         session(44_100, false);
@@ -2806,14 +3402,19 @@ mod tests {
         assert_eq!(again, grid_cache::Prepared::Kept);
         assert_eq!(inode(), Some(kept), "found, not written again");
 
-        let mut r = keeping_grids(48_000, &cache);
+        let mut r =
+            BinauralRenderer::unbuilt(48_000, keeping(Some(&cache), None), Arc::new(|_| {}));
         r.set_synchronous_builds(true);
         let source = HrirSource::Sofa(sofa.as_str().into());
         r.ensure_source(&source, itd::DEFAULT_HEAD_RADIUS_M, true, 0);
-        assert_eq!(r.hrir.effective, source);
+        assert_eq!(r.grid().effective, source);
         assert_eq!(inode(), Some(kept), "read by the session, not rebuilt");
         let built = measured::hrir_set_from_sofa(&sofa, &Default::default(), 48_000, true).unwrap();
-        assert_eq!(r.hrir.set.to_bytes(), built.to_bytes(), "the same kernels");
+        assert_eq!(
+            r.grid().set.to_bytes(),
+            built.to_bytes(),
+            "the same kernels"
+        );
 
         let other = grid_cache::GridCache {
             path: dir.join("other.grid"),
@@ -4318,13 +4919,13 @@ mod tests {
                     left: [0.0; HRIR_LEN],
                     right: [0.0; HRIR_LEN],
                 };
-                let key = r.hrir.set.quantize_direction(
+                let key = r.grid().set.quantize_direction(
                     az,
                     el,
                     crate::live_params::HrirUpdateLattice::default().subdiv(),
                 );
-                r.hrir.set.at_key(key, &mut kernel);
-                let len = r.hrir.set.len();
+                r.grid().set.at_key(key, &mut kernel);
+                let len = r.grid().set.len();
                 for (ear, k) in [(0usize, &kernel.left[..len]), (1, &kernel.right[..len])] {
                     let rendered: Vec<f32> = (0..n).map(|s| out[2 * s + ear]).collect();
                     let got = band_db(&rendered, &centres);

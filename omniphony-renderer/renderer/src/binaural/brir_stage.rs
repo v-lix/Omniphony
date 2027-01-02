@@ -46,11 +46,13 @@
 //! part of the response follows the head no later than it lies into the
 //! response. Banks and sets the stage replaces are freed on a thread of
 //! their own. The set loaded for a head-tracked listener holds every orientation; without tracking only the one nearest straight ahead
-//! is resident (see [`crate::live_params::BrirLiveParams`]).
+//! is resident (see [`crate::live_params::BrirLiveParams`]). A prepared room
+//! need not wait for the worker: a host can have it loaded before the first
+//! frame ([`BrirStage::prepare`]).
 
 use std::sync::{Arc, Weak};
 
-use super::brir::{BrirLoadOptions, BrirSet};
+use super::brir::{BrirLoadOptions, BrirSet, ExtractedRoom, is_prepared_room};
 use super::head_pose::HeadPose;
 use super::lfe::{self, LfeFilter, LfeGain};
 use super::{ChannelFeed, DIRECT_EAR_GAIN};
@@ -275,11 +277,21 @@ struct LoadOutcome {
     loaded: Option<Loaded>,
 }
 
+/// A prepared room already read and checked, under the name a load asks for
+/// it by ([`BrirStage::offer_prepared_room`]).
+struct OfferedRoom {
+    path: String,
+    room: ExtractedRoom,
+}
+
 /// What the stage asks its worker for.
 enum Request {
     Load {
         key: LoadKey,
         buses: usize,
+        /// What the load builds on instead of reading the key's file, when
+        /// that room was offered.
+        offered: Option<Box<OfferedRoom>>,
     },
     Bank {
         set: Arc<BrirSet>,
@@ -355,9 +367,20 @@ impl StageBuilder for Builder {
         sink: &BrirStatusSink,
     ) -> Option<Built> {
         match request {
-            Request::Load { key, buses } => {
-                let loaded =
-                    BrirStage::load_ready(&self.plan, &key, buses, self.sample_rate, sink, stores);
+            Request::Load {
+                key,
+                buses,
+                offered,
+            } => {
+                let loaded = BrirStage::load_ready(
+                    &self.plan,
+                    &key,
+                    buses,
+                    self.sample_rate,
+                    sink,
+                    stores,
+                    offered,
+                );
                 Some(Built {
                     load: Some(LoadOutcome { key, loaded }),
                     bank: None,
@@ -406,6 +429,9 @@ pub struct BrirStage {
     /// What was taken from the worker and not adopted yet. The box is only
     /// ever swapped, so that taking an outcome does not free one.
     landed: Box<Built>,
+    /// Boxed here, off the audio thread, so that a load request moves a
+    /// pointer.
+    offered: Option<Box<OfferedRoom>>,
     /// Per bus: the kernel it is rendered from - an emitter's, or the
     /// room's LFE past them - `None` for a bus fed to both ears.
     bus_emitter: Vec<Option<usize>>,
@@ -483,6 +509,7 @@ impl BrirStage {
             pending_orientation: None,
             worker,
             landed: Box::default(),
+            offered: None,
             bus_emitter: Vec::with_capacity(PREALLOC_BUSES),
             bus_feed: Vec::with_capacity(PREALLOC_BUSES),
             lfe_lp: Vec::with_capacity(PREALLOC_BUSES),
@@ -525,8 +552,9 @@ impl BrirStage {
         sample_rate: u32,
         sink: &BrirStatusSink,
         stores: &crate::managed_files::StoreRoot,
+        offered: Option<Box<OfferedRoom>>,
     ) -> Option<Loaded> {
-        match Self::load(key, sample_rate, stores) {
+        match Self::load(key, sample_rate, stores, offered) {
             Ok(set) => {
                 let set = Arc::new(set);
                 let (yaw, pitch) = (0.0, 0.0);
@@ -562,12 +590,29 @@ impl BrirStage {
         key: &LoadKey,
         sample_rate: u32,
         stores: &crate::managed_files::StoreRoot,
+        offered: Option<Box<OfferedRoom>>,
     ) -> Result<BrirSet, String> {
+        if let Some(offered) = offered {
+            return BrirSet::from_prepared_room(offered.room, sample_rate, &key.opts)
+                .map_err(|e| format!("prepared room '{}': {e}", key.path));
+        }
         if key.path.trim().is_empty() {
             return Err("no BRIR file selected".to_string());
         }
         let file = stores.locate(crate::managed_files::Store::Hrtf, &key.path);
         BrirSet::load(&file, sample_rate, &key.opts).map_err(|e| e.to_string())
+    }
+
+    /// The prepared room at `path`, already read and checked
+    /// ([`crate::binaural::brir::read_prepared_room`]): the next load of
+    /// `path`, by [`Self::prepare`] or a frame, builds on it instead of
+    /// reading the file again. One room at a time; [`Self::prepare`] drops
+    /// one offered under another name.
+    pub fn offer_prepared_room(&mut self, path: &str, room: ExtractedRoom) {
+        self.offered = Some(Box::new(OfferedRoom {
+            path: path.to_string(),
+            room,
+        }));
     }
 
     /// Look bare names up in `stores`: the engine's own HRTF store.
@@ -668,9 +713,12 @@ impl BrirStage {
         if self.load_due
             && let Some(key) = &self.key
         {
+            let offered = &mut self.offered;
             self.load_due = !self.worker.request(|| Request::Load {
                 key: key.clone(),
                 buses,
+                // Its name goes along: nothing of it is freed here.
+                offered: offered.take_if(|offered| offered.path == *key.path),
             });
         }
         self.collect();
@@ -688,6 +736,67 @@ impl BrirStage {
             // still land, and the set plays until then.
             None => {}
         }
+    }
+
+    /// Load the room at `path` with `opts` now, on the calling thread, when
+    /// it is a prepared room ([`crate::binaural::brir::prepare_room`]), as
+    /// [`Self::ensure_loaded`] does with synchronous builds: the set, its
+    /// front bank and the streams of `buses` buses are resident on return,
+    /// so the first frame renders through the room instead of the HRTF
+    /// stage's fallback. The load's status is reported as a worker load's
+    /// is, and a room that fails to load is not asked for again by the
+    /// frames, as after a failed worker load. Returns whether the stage is
+    /// ready.
+    ///
+    /// A room-response SOFA file is left to the worker that the first frame
+    /// hands it to: reading and partitioning one can take seconds. So is
+    /// every file with synchronous builds on, which load on the requesting
+    /// frame anyway. A no-op when the stage already tracks this load.
+    ///
+    /// For a host's control thread, before the first frame: the load
+    /// allocates, and reads the file unless the room was offered
+    /// ([`Self::offer_prepared_room`]) - never on the audio thread.
+    pub fn prepare(
+        &mut self,
+        path: &Arc<str>,
+        opts: &BrirLoadOptions,
+        file_generation: u64,
+        buses: usize,
+    ) -> bool {
+        let key = LoadKey {
+            path: Arc::clone(path),
+            opts: *opts,
+            file_generation,
+        };
+        if self.key.as_ref() == Some(&key)
+            || self.worker.builds_synchronously()
+            || path.trim().is_empty()
+        {
+            return self.is_ready();
+        }
+        // The room the engine read and checked while it built the session on
+        // its loudspeakers: the load builds on it, the file read once. One
+        // offered under another name is not this load's, and goes.
+        self.offered.take_if(|offered| offered.path != **path);
+        if self.offered.is_none() {
+            let stores = self.worker.stores();
+            if !is_prepared_room(&stores.locate(crate::managed_files::Store::Hrtf, path)) {
+                return false;
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let generation = self.set_generation;
+        self.worker.set_synchronous_builds(true);
+        self.ensure_loaded(path, opts, file_generation, buses);
+        self.worker.set_synchronous_builds(false);
+        if self.set_generation != generation {
+            log::info!(
+                "binaural: room '{path}' ready at {} Hz before the first frame, in {} ms",
+                self.sample_rate,
+                t0.elapsed().as_millis()
+            );
+        }
+        self.is_ready()
     }
 
     /// Give up the resident set, if any: the stage is unready until the next
@@ -1259,11 +1368,63 @@ pub(crate) mod test_support {
         };
         Arc::new(BrirSet::from_raw(&raw, 48000, &opts).unwrap())
     }
+
+    /// A prepared room of loudspeakers at SOFA azimuths `spk_az` (2 m ring,
+    /// left positive), front view only, 48 kHz, written to `name` in a fresh
+    /// directory of its own: its path.
+    pub(crate) fn prepared_room_file(name: &str, spk_az: &[f32]) -> std::path::PathBuf {
+        use crate::binaural::brir::{ExtractedRoom, OrientationSelection};
+        use crate::binaural::source_id::SourceId;
+        let dir = std::env::temp_dir().join(format!("brir-prepare-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (e, n) = (spk_az.len(), 600);
+        let emitters: Vec<f32> = spk_az
+            .iter()
+            .flat_map(|az| {
+                let az = az.to_radians();
+                [2.0 * az.cos(), 2.0 * az.sin(), 0.0]
+            })
+            .collect();
+        let mut ir = vec![0.0f32; 2 * e * n];
+        for ear in 0..2 {
+            for k in 0..e {
+                let base = (ear * e + k) * n;
+                ir[base + 40 + 5 * k] = if ear == 0 { 0.8 } else { 0.6 };
+                for t in 100..n {
+                    ir[base + t] = 0.05 * (-(t as f32) / 150.0).exp();
+                }
+            }
+        }
+        let raw = RawRoomIr {
+            conventions: "MultiSpeakerBRIR",
+            sample_rate: 48000.0,
+            m: 1,
+            r: 2,
+            e,
+            n,
+            source_position: &[0.0, 0.0, 0.0],
+            emitter_position: &emitters,
+            listener_position: &[0.0, 0.0, 0.0],
+            listener_view: &[1.0, 0.0, 0.0],
+            listener_up: &[],
+            receiver_position: &[],
+            data_ir: &ir,
+            ir_first: 0,
+            data_delay: &[],
+            room_type: None,
+            room_corners: None,
+        };
+        let room = ExtractedRoom::extract(&raw, OrientationSelection::FrontOnly).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, room.to_prepared(SourceId::of(name.as_bytes()))).unwrap();
+        path
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{synth_set, synth_set_decay};
+    use super::test_support::{prepared_room_file, synth_set, synth_set_decay};
     use super::*;
     use crate::binaural::brir::BrirPair;
 
@@ -2142,6 +2303,209 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 2, "read again");
     }
 
+    fn status_stage() -> (BrirStage, Arc<std::sync::Mutex<Vec<BrirStatus>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<BrirStatus>::new()));
+        let sink_seen = Arc::clone(&seen);
+        let stage = BrirStage::with_status_sink(
+            48000,
+            Arc::new(move |s| sink_seen.lock().unwrap().push(s)),
+        );
+        (stage, seen)
+    }
+
+    /// Call `ensure_loaded` until `done` holds, as the frames of a stream
+    /// would while the worker loads.
+    fn frames_until(
+        stage: &mut BrirStage,
+        path: &Arc<str>,
+        generation: u64,
+        done: impl Fn(&BrirStage) -> bool,
+    ) {
+        let guard = crate::test_support::HangGuard::start();
+        while !done(stage) {
+            guard.check("the worker's load");
+            stage.ensure_loaded(path, &BrirLoadOptions::default(), generation, 3);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// A prepared room loads on the preparing thread: resident on return,
+    /// its status reported, and the frames that then ask for the same load
+    /// load nothing more - until the file is replaced under its name.
+    #[test]
+    fn a_prepared_room_is_resident_before_the_first_frame() {
+        let room = prepared_room_file("room.room", &[30.0, -30.0, 0.0]);
+        let path: Arc<str> = room.to_str().unwrap().into();
+        let (mut stage, seen) = status_stage();
+        let opts = BrirLoadOptions::default();
+        assert!(stage.prepare(&path, &opts, 0, 3));
+        assert!(stage.is_ready());
+        assert_eq!(stage.set_generation(), 1);
+        assert_eq!(stage.set().unwrap().emitters().len(), 3);
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].path, *path);
+            assert!(seen[0].loaded.is_some() && seen[0].error.is_none());
+        }
+        assert!(stage.prepare(&path, &opts, 0, 3), "prepared again: no load");
+        stage.ensure_loaded(&path, &opts, 0, 3);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        stage.ensure_loaded(&path, &opts, 0, 3);
+        assert_eq!(stage.set_generation(), 1, "the frames load nothing");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        frames_until(&mut stage, &path, 1, |s| s.set_generation() == 2);
+        assert_eq!(stage.set_generation(), 2, "a replaced file loads again");
+        std::fs::remove_dir_all(room.parent().unwrap()).unwrap();
+    }
+
+    /// A room the engine already read and checked, offered to the stage, is
+    /// what the stage's load builds on, by `prepare` or by a frame: the file
+    /// is not read again - here it is gone by then. A room offered under
+    /// another name is not used.
+    #[test]
+    fn an_offered_room_is_built_on_without_reading_the_file_again() {
+        let room = prepared_room_file("offered.room", &[30.0, -30.0, 0.0]);
+        let path: Arc<str> = room.to_str().unwrap().into();
+        let read = crate::binaural::brir::read_prepared_room(&room)
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(room.parent().unwrap()).unwrap();
+        let opts = BrirLoadOptions::default();
+
+        let (mut stage, seen) = status_stage();
+        stage.offer_prepared_room("another.room", read.clone());
+        assert!(
+            !stage.prepare(&path, &opts, 0, 3),
+            "another room's: the file is gone"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+
+        let (mut stage, seen) = status_stage();
+        stage.offer_prepared_room(&path, read.clone());
+        assert!(stage.prepare(&path, &opts, 0, 3));
+        assert_eq!(stage.set().unwrap().emitters().len(), 3);
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert!(seen[0].loaded.is_some() && seen[0].error.is_none());
+        }
+
+        let (mut stage, _seen) = status_stage();
+        stage.offer_prepared_room(&path, read);
+        frames_until(&mut stage, &path, 0, BrirStage::is_ready);
+        assert!(stage.is_ready(), "a frame's load builds on it too");
+    }
+
+    /// A room offered for a load the full queue refuses is still there when
+    /// the load is asked again.
+    #[test]
+    fn an_offered_room_outlasts_a_full_queue() {
+        let room = prepared_room_file("refused.room", &[30.0, -30.0, 0.0]);
+        let path: Arc<str> = room.to_str().unwrap().into();
+        let read = crate::binaural::brir::read_prepared_room(&room)
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(room.parent().unwrap()).unwrap();
+        // Holds the worker up in its first report, the queue then filled.
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let arrived = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink: BrirStatusSink = {
+            let (gate, arrived) = (Arc::clone(&gate), Arc::clone(&arrived));
+            Arc::new(move |_| {
+                arrived.store(true, std::sync::atomic::Ordering::Release);
+                drop(gate.lock().unwrap());
+            })
+        };
+        let mut stage = BrirStage::with_status_sink(48000, sink);
+        let held = gate.lock().unwrap();
+        let missing = || Request::Load {
+            key: LoadKey {
+                path: "/nonexistent.room".into(),
+                opts: BrirLoadOptions::default(),
+                file_generation: 0,
+            },
+            buses: 3,
+            offered: None,
+        };
+        assert!(stage.worker.request(missing));
+        let guard = crate::test_support::HangGuard::start();
+        while !arrived.load(std::sync::atomic::Ordering::Acquire) {
+            guard.check("the worker's first report");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        while stage.worker.request(missing) {}
+
+        stage.offer_prepared_room(&path, read);
+        stage.ensure_loaded(&path, &BrirLoadOptions::default(), 0, 3);
+        assert!(stage.load_due, "refused");
+        assert!(
+            stage.offered.is_some(),
+            "and the room kept for the next try"
+        );
+        drop(held);
+        frames_until(&mut stage, &path, 0, BrirStage::is_ready);
+        assert!(stage.is_ready(), "built on the room offered");
+        assert!(stage.offered.is_none());
+    }
+
+    /// What `prepare` leaves to the first frame: a file that is not a
+    /// prepared room (a room-response SOFA file, a missing file, no file at
+    /// all) and every load with synchronous builds on. It loads nothing and
+    /// reports nothing for them; the frame's load then does as before.
+    #[test]
+    fn prepare_leaves_all_but_a_prepared_room_to_the_frames() {
+        let room = prepared_room_file("left.room", &[30.0, -30.0, 0.0]);
+        let dir = room.parent().unwrap();
+        let sofa = dir.join("room.sofa");
+        std::fs::write(&sofa, b"\x89HDF\r\n\x1a\nnot a prepared room").unwrap();
+        let opts = BrirLoadOptions::default();
+        for path in [
+            sofa.to_str().unwrap(),
+            dir.join("missing.room").to_str().unwrap(),
+            "",
+        ] {
+            let path: Arc<str> = path.into();
+            let (mut stage, seen) = status_stage();
+            assert!(!stage.prepare(&path, &opts, 0, 3), "{path}");
+            assert!(!stage.is_ready());
+            assert!(seen.lock().unwrap().is_empty(), "{path}: nothing reported");
+            frames_until(&mut stage, &path, 0, |_| !seen.lock().unwrap().is_empty());
+            let seen = seen.lock().unwrap();
+            assert!(seen[0].error.is_some(), "{path}: the frame's load reports");
+        }
+
+        let (mut stage, seen) = status_stage();
+        stage.set_synchronous_builds(true);
+        let path: Arc<str> = room.to_str().unwrap().into();
+        assert!(!stage.prepare(&path, &opts, 0, 3));
+        assert!(seen.lock().unwrap().is_empty());
+        stage.ensure_loaded(&path, &opts, 0, 3);
+        assert!(stage.is_ready(), "loaded by the requesting frame");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A prepared room that cannot be loaded is reported while preparing,
+    /// once: the stage stays unready (the cascade runs on the HRTF stage)
+    /// and the frames do not load it again, as after a failed worker load.
+    #[test]
+    fn a_prepared_room_that_fails_is_reported_once() {
+        let room = prepared_room_file("bad.room", &[30.0, -30.0, 0.0]);
+        std::fs::write(&room, b"OMNIROOM and then nothing a room holds").unwrap();
+        let path: Arc<str> = room.to_str().unwrap().into();
+        let (mut stage, seen) = status_stage();
+        assert!(!stage.prepare(&path, &BrirLoadOptions::default(), 0, 3));
+        assert!(!stage.is_ready());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(seen.lock().unwrap()[0].error.is_some());
+        stage.ensure_loaded(&path, &BrirLoadOptions::default(), 0, 3);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        stage.ensure_loaded(&path, &BrirLoadOptions::default(), 0, 3);
+        assert_eq!(seen.lock().unwrap().len(), 1, "not asked for again");
+        std::fs::remove_dir_all(room.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn unready_stage_is_silent_and_reports_its_latency() {
         let mut stage = BrirStage::new(48000);
@@ -2250,6 +2614,7 @@ mod tests {
         let load = |path: &str| Request::Load {
             key: key_of(path),
             buses: 3,
+            offered: None,
         };
         let bank = |orientation| Request::Bank {
             set: Arc::clone(&set),

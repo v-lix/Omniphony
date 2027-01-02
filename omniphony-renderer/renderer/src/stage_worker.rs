@@ -203,6 +203,11 @@ impl<B: StageBuilder> StageWorker<B> {
         self.stores = stores;
     }
 
+    /// Where a request made now has bare file names looked up.
+    pub(crate) fn stores(&self) -> &StoreRoot {
+        &self.stores
+    }
+
     /// Build on the calling thread, inside [`Self::request`], so the outcome
     /// is there to take on the frame that asks for it. For offline renders,
     /// whose output must not depend on how fast the worker is; a live host

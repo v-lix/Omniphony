@@ -97,8 +97,10 @@ impl LayoutFollower {
 
 /// Rebuild and publish the topology while it is outdated, or its grid no
 /// longer the bridge's, and no host owns the rebuilds. Claims `recomputing`
-/// like a host's recompute, so the two never publish over each other.
-fn follow(control: &RendererControl) {
+/// like a host's recompute, so the two never publish over each other. On the
+/// worker, but for a room loaded before the first frame
+/// ([`super::SpatialRenderer::prepare_binaural_stage`]).
+pub(super) fn follow(control: &RendererControl) {
     // A rebuild a host queued behind this worker's (it found `recomputing`
     // held) is owed whatever it was for: run once more, unconditionally.
     let mut owed = false;

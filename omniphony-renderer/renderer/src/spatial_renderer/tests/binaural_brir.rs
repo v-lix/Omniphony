@@ -698,3 +698,70 @@ fn a_real_time_host_without_osc_moves_onto_the_brir_set() {
     }
     assert!(r.control.render_layout_outdated());
 }
+
+/// A headphone render on a prepared room loads it in
+/// `prepare_binaural_stage` and moves onto the room's own topology there:
+/// the first frame convolves through the room, the follower has nothing
+/// left to do, and a rate change prepares the new stage's room the same way,
+/// at once.
+#[test]
+fn a_prepared_room_plays_from_the_first_frame_on_its_own_topology() {
+    use crate::binaural::brir_stage::test_support::prepared_room_file;
+    let room = prepared_room_file(
+        "first-frame.room",
+        &[0.0, 30.0, -30.0, 90.0, -90.0, 135.0, -135.0],
+    );
+    let mut r = build_cascade_test_renderer(LiveEvaluationMode::PrecomputedCartesian, false);
+    {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.binaural.hrir_source =
+            crate::binaural::HrirSource::Brir(room.display().to_string().into());
+    }
+    assert!(!r.control.active_topology().brir_layout);
+    r.prepare_binaural_stage();
+    assert!(r.brir.is_ready(), "the room is resident before any frame");
+    let topology = r.control.active_topology();
+    assert!(topology.brir_layout, "on the room's own loudspeakers");
+    assert_eq!(topology.num_speakers, 8, "seven and the LFE");
+    assert!(!r.control.render_layout_outdated());
+    assert!(r.control.binaural_brir_status().loaded.is_some());
+
+    let pcm = vec![0.1f32; 480 * 2];
+    let out = r.render_frame(&pcm, 2, &[], Vec::new(), false).unwrap();
+    assert_eq!(out.n_channels, 2);
+    assert!(r.control.brir_rendering(), "the first frame convolves");
+    assert!(std::sync::Arc::ptr_eq(
+        &topology,
+        &r.control.active_topology()
+    ));
+
+    r.set_sample_rate(96_000).unwrap();
+    assert!(r.brir.is_ready(), "prepared at the new rate");
+    assert_eq!(r.brir.sample_rate(), 96_000);
+    assert!(r.control.active_topology().brir_layout);
+    r.render_frame(&pcm, 2, &[], Vec::new(), false).unwrap();
+    assert!(r.control.brir_rendering());
+    std::fs::remove_dir_all(room.parent().unwrap()).unwrap();
+}
+
+/// While a host claims the rebuilds, preparing loads the room but leaves
+/// the topology to the host, as the follower does.
+#[test]
+fn a_prepared_room_leaves_the_topology_to_a_host_that_claims_the_rebuilds() {
+    use crate::binaural::brir_stage::test_support::prepared_room_file;
+    let room = prepared_room_file("host-owned.room", &[0.0, 30.0, -30.0, 110.0, -110.0]);
+    let mut r = build_cascade_test_renderer(LiveEvaluationMode::PrecomputedCartesian, false);
+    r.control.set_relayout_by_host(true);
+    {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.binaural.hrir_source =
+            crate::binaural::HrirSource::Brir(room.display().to_string().into());
+    }
+    r.prepare_binaural_stage();
+    assert!(r.brir.is_ready());
+    assert!(!r.control.active_topology().brir_layout);
+    assert!(r.control.render_layout_outdated(), "the host's to settle");
+    std::fs::remove_dir_all(room.parent().unwrap()).unwrap();
+}

@@ -2301,9 +2301,9 @@ pub struct RendererControl {
     /// Shared with this engine's [`StoreRoot`](crate::managed_files::StoreRoot)s.
     pub config_path: Arc<Mutex<Option<PathBuf>>>,
 
-    /// Where the host keeps a SOFA set's finished HRIR grid between sessions
-    /// (`binaural.hrtf_grid_cache`): the config's, not a live option, and
-    /// shared with this engine's HRIR worker.
+    /// Where the host keeps finished HRIR grids between sessions
+    /// (`binaural.hrtf_grid_cache` and `binaural.kemar_grid_cache`): the
+    /// config's, not live options, and shared with this engine's HRIR worker.
     grid_caches: crate::binaural::grid_cache::GridCaches,
 
     /// Diagnostic: did the active config path actually load, or did the host
